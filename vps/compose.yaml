@@ -1,0 +1,148 @@
+# O Autoflix na VPS, em /srv/apps/autoflix, com a biblioteca no Google Drive.
+# O Projerchestral publica as versões trocando a linha "image" das imagens do ghcr.io: por isso a
+# versão fica por extenso, a mesma nas duas. Passo a passo em vps/README.md.
+name: autoflix
+
+x-logs: &logs
+  driver: json-file
+  options: { max-size: 10m, max-file: "3" }
+
+services:
+  # Monta o Drive em ./drive/mount (veja drive.sh). Montar exige muito poder sobre a máquina:
+  # este contêiner não abre porta, não divide rede com ninguém e tem a versão fixa.
+  rclone:
+    image: rclone/rclone:1.75.2
+    entrypoint: ["/bin/sh", "/drive.sh"]
+    command:
+      - mount
+      - ${DRIVE_REMOTE:-gdrive:Autoflix}
+      - --config=/config/rclone.conf
+      - --cache-dir=/cache
+      - --allow-other
+      - --uid=${PUID:?defina PUID no .env}
+      - --gid=${PGID:?defina PGID no .env}
+      - --umask=022
+      - --vfs-cache-mode=full
+      - --vfs-cache-max-size=40G
+      - --vfs-cache-min-free-space=30G
+      - --vfs-cache-max-age=168h
+      - --vfs-read-chunk-size=16M
+      - --vfs-read-ahead=512M
+      - --buffer-size=16M
+      - --dir-cache-time=168h
+      - --poll-interval=1m
+      - --transfers=2
+      - --drive-chunk-size=64M
+      - --log-level=INFO
+    volumes:
+      - ./drive.sh:/drive.sh:ro
+      - ./drive/config:/config
+      - ./drive/cache:/cache
+      - type: bind
+        source: ./drive/mount
+        target: /drive
+        bind: { propagation: rshared }
+    networks: [drive]
+    devices: [/dev/fuse]
+    cap_drop: [ALL]
+    cap_add: [SYS_ADMIN, DAC_OVERRIDE]
+    security_opt: ["apparmor:unconfined", "no-new-privileges:true"]
+    mem_limit: 1g
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "mountpoint -q /drive/ro/drive && timeout 20 ls /drive/ro/drive >/dev/null"]
+      interval: 15s
+      timeout: 25s
+      retries: 3
+      start_period: 30s
+    logging: *logs
+    restart: unless-stopped
+
+  autoflix-jellyfin:
+    image: jellyfin/jellyfin:12.4
+    user: "${PUID}:${PGID}"
+    environment:
+      TZ: America/Sao_Paulo
+      JELLYFIN_PublishedServerUrl: https://autoflix.emioitenta.com.br
+    volumes:
+      - ./jellyfin/config:/config
+      - ./jellyfin/cache:/cache
+      - type: bind
+        source: ./drive/mount/ro
+        target: /media
+        bind: { propagation: rslave }
+    # Só de dentro da VPS, para o assistente inicial. De fora, sempre pelo Caddy.
+    ports: ["127.0.0.1:8096:8096"]
+    networks: [default, publicos]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.5
+    mem_limit: 3g
+    logging: *logs
+    depends_on: { rclone: { condition: service_healthy } }
+    restart: unless-stopped
+
+  autoflix-api:
+    image: ghcr.io/murandido/autoflix-api:build-1-1c55960
+    user: "${PUID}:${PGID}"
+    environment:
+      JELLYFIN_URL: http://autoflix-jellyfin:8096
+      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      LIBRARY_PATH: /media/drive
+      JELLYFIN_LIBRARY_PATH: /media/drive
+      LIBRARY_IS_MOUNT: "true"
+      DATA_PATH: /data
+      MIN_FREE_GB: "40"
+      MAX_STAGING_GB: "40"
+      CONVERTER_URL: http://converter:8098
+    volumes:
+      - ./api-data:/data
+      - type: bind
+        source: ./drive/mount/rw
+        target: /media
+        bind: { propagation: rslave }
+    networks: [default, publicos, conversion]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+    logging: *logs
+    depends_on:
+      rclone: { condition: service_healthy }
+      autoflix-jellyfin: { condition: service_started }
+    restart: unless-stopped
+
+  # Sem internet e sem poder escrever na biblioteca.
+  converter:
+    image: ghcr.io/murandido/autoflix-converter:build-1-1c55960
+    user: "${PUID}:${PGID}"
+    environment:
+      LIBRARY_PATH: /media/drive
+      DATA_PATH: /data
+      X264_PRESET: faster
+    volumes:
+      - ./api-data/staging:/data/staging
+      - type: bind
+        source: ./drive/mount/ro
+        target: /media
+        bind: { propagation: rslave }
+    networks: [conversion]
+    cpus: 1.0
+    cpu_shares: 128
+    mem_limit: 2g
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logs
+    depends_on: { rclone: { condition: service_healthy } }
+    restart: unless-stopped
+
+networks:
+  drive:
+  conversion:
+    internal: true
+  # A rede do Caddy da VPS, dividida com outros projetos públicos.
+  publicos:
+    external: true
