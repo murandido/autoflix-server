@@ -1,0 +1,267 @@
+//! Fila de importação: um download por vez, com o estado salvo em disco.
+use crate::{Config, media::{self, Media}};
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use tokio::{io::AsyncWriteExt, sync::Notify};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+const SPACE_CHECK_EVERY: u64 = 64 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status { Queued, WaitingSpace, Downloading, Processing, Done, Failed, Cancelled }
+
+impl Status {
+    fn finished(self) -> bool {
+        matches!(self, Status::Done | Status::Failed | Status::Cancelled)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: String,
+    pub url: Url,
+    pub media: Media,
+    pub status: Status,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub error: Option<String>,
+    pub path: Option<PathBuf>,
+    pub created_at: u64,
+}
+
+struct Entry { job: Job, cancel: CancellationToken }
+
+pub enum Removal { Cancelled, Removed, Busy, NotFound }
+
+/// O disco não comporta o arquivo agora; a importação espera em vez de falhar.
+#[derive(Debug)]
+struct NoSpace;
+impl std::fmt::Display for NoSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("sem espaço livre suficiente") }
+}
+impl std::error::Error for NoSpace {}
+
+pub struct Queue {
+    cfg: Config,
+    jobs: Mutex<HashMap<String, Entry>>,
+    wake: Notify,
+    http: reqwest::Client,
+    jellyfin: reqwest::Client,
+}
+
+impl Queue {
+    pub fn open(cfg: Config, jellyfin: reqwest::Client) -> Result<Arc<Self>> {
+        // A pasta de downloads só guarda parciais, que recomeçam do zero.
+        let staging = cfg.data.join("staging");
+        std::fs::create_dir_all(&staging)?;
+        for f in std::fs::read_dir(&staging)? {
+            let p = f?.path();
+            if p.extension().is_some_and(|e| e == "part") { std::fs::remove_file(p)?; }
+        }
+        let saved: Vec<Job> = match std::fs::read(cfg.data.join("jobs.json")) {
+            Ok(b) => serde_json::from_slice(&b).context("jobs.json ilegível")?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.into()),
+        };
+        let jobs = saved.into_iter().map(|mut job| {
+            if !job.status.finished() { job.status = Status::Queued; job.downloaded = 0; }
+            (job.id.clone(), Entry { job, cancel: CancellationToken::new() })
+        }).collect();
+        let http = crate::net::download_client(cfg.allow_private)?;
+        Ok(Arc::new(Self { cfg, jobs: Mutex::new(jobs), wake: Notify::new(), http, jellyfin }))
+    }
+
+    pub fn add(&self, url: Url, media: Media) -> Result<Job> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        let job = Job {
+            id: uuid::Uuid::new_v4().to_string(), url, media, status: Status::Queued,
+            downloaded: 0, total: None, error: None, path: None, created_at: now,
+        };
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.insert(job.id.clone(), Entry { job: job.clone(), cancel: CancellationToken::new() });
+        if let Err(e) = self.save(&jobs) { jobs.remove(&job.id); return Err(e); }
+        self.wake.notify_one();
+        Ok(job)
+    }
+
+    pub fn list(&self) -> Vec<Job> {
+        let mut all: Vec<Job> = self.jobs.lock().unwrap().values().map(|e| e.job.clone()).collect();
+        all.sort_by_key(|j| std::cmp::Reverse(j.created_at));
+        all
+    }
+
+    pub fn get(&self, id: &str) -> Option<Job> {
+        self.jobs.lock().unwrap().get(id).map(|e| e.job.clone())
+    }
+
+    /// Cancela o que está em andamento, ou tira da lista o que já terminou. Nunca apaga da biblioteca.
+    pub fn remove(&self, id: &str) -> Result<Removal> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(e) = jobs.get_mut(id) else { return Ok(Removal::NotFound) };
+        let done = match e.job.status {
+            Status::Processing => return Ok(Removal::Busy),
+            s if s.finished() => { jobs.remove(id); Removal::Removed }
+            _ => { e.job.status = Status::Cancelled; e.cancel.cancel(); Removal::Cancelled }
+        };
+        self.save(&jobs)?;
+        Ok(done)
+    }
+
+    fn save(&self, jobs: &HashMap<String, Entry>) -> Result<()> {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        let list: Vec<&Job> = jobs.values().map(|e| &e.job).collect();
+        let tmp = self.cfg.data.join("jobs.json.tmp");
+        // Links podem carregar tokens, então só o dono lê o arquivo.
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(&serde_json::to_vec(&list)?)?;
+        f.sync_all()?;
+        std::fs::rename(tmp, self.cfg.data.join("jobs.json"))?;
+        Ok(())
+    }
+
+    /// Altera a importação, a menos que ela já tenha terminado ou sido cancelada.
+    fn update(&self, id: &str, persist: bool, f: impl FnOnce(&mut Job)) -> bool {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(e) = jobs.get_mut(id).filter(|e| !e.job.status.finished()) else { return false };
+        f(&mut e.job);
+        if persist && let Err(e) = self.save(&jobs) { tracing::error!("não salvei a fila: {e:#}"); }
+        true
+    }
+
+    pub async fn run(self: Arc<Self>) {
+        loop {
+            let next = {
+                let jobs = self.jobs.lock().unwrap();
+                jobs.values().filter(|e| e.job.status == Status::Queued)
+                    .min_by_key(|e| e.job.created_at).map(|e| (e.job.clone(), e.cancel.clone()))
+            };
+            match next {
+                Some((job, cancel)) => self.process(job, cancel).await,
+                None => self.wake.notified().await,
+            }
+        }
+    }
+
+    async fn process(&self, job: Job, cancel: CancellationToken) {
+        let part = self.cfg.data.join("staging").join(format!("{}.part", job.id));
+        let result = loop {
+            let attempt = tokio::select! {
+                _ = cancel.cancelled() => break Ok(()),
+                r = self.download(&job, &part) => r,
+            };
+            match attempt {
+                Ok(dest) => {
+                    if !self.update(&job.id, true, |j| j.status = Status::Processing) { break Ok(()) }
+                    break self.finish(&job, &part, &dest).await;
+                }
+                Err(e) if e.is::<NoSpace>() => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    self.update(&job.id, true, |j| { j.status = Status::WaitingSpace; j.downloaded = 0; });
+                    tokio::select! {
+                        _ = cancel.cancelled() => break Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        let _ = tokio::fs::remove_file(&part).await;
+        if let Err(e) = result {
+            // `without_url` evita expor em log o token que um link pode ter.
+            let text = match e.downcast::<reqwest::Error>() {
+                Ok(e) => describe(e.without_url()),
+                Err(e) => format!("{e:#}"),
+            };
+            tracing::warn!(id = job.id, "importação falhou: {text}");
+            self.update(&job.id, true, |j| { j.status = Status::Failed; j.error = Some(text); });
+        }
+    }
+
+    /// Baixa para `part` e devolve o caminho final relativo à biblioteca.
+    async fn download(&self, job: &Job, part: &Path) -> Result<PathBuf> {
+        self.update(&job.id, true, |j| j.status = Status::Downloading);
+        let res = self.http.get(job.url.clone()).send().await?.error_for_status()?;
+        let head = |n: &str| res.headers().get(n).and_then(|v| v.to_str().ok());
+        let ext = media::pick_extension(head("content-disposition"), res.url().path(), head("content-type"))
+            .ok_or_else(|| anyhow!("o link não entrega um arquivo de vídeo (tipo: {})", head("content-type").unwrap_or("desconhecido")))?;
+        if head("content-type").is_some_and(|t| t.starts_with("text/html")) {
+            bail!("o link abre uma página, não o arquivo de vídeo");
+        }
+        let dest = job.media.library_path(&ext);
+        if self.cfg.library.join(&dest).exists() { bail!("já existe na biblioteca: {}", dest.display()); }
+
+        let total = res.content_length();
+        let (free, capacity) = self.space()?;
+        if total.unwrap_or(0).saturating_add(self.cfg.min_free) > capacity {
+            bail!("o arquivo não cabe neste disco");
+        }
+        if total.unwrap_or(0).saturating_add(self.cfg.min_free) > free { return Err(NoSpace.into()); }
+        self.update(&job.id, false, |j| j.total = total);
+
+        let mut file = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::create(part).await?);
+        let (mut done, mut checked) = (0u64, 0u64);
+        let mut body = res.bytes_stream();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            file.write_all(&chunk).await?;
+            done += chunk.len() as u64;
+            self.update(&job.id, false, |j| j.downloaded = done);
+            if done - checked >= SPACE_CHECK_EVERY {
+                checked = done;
+                if self.space()?.0 < self.cfg.min_free { return Err(NoSpace.into()); }
+            }
+        }
+        file.flush().await?;
+        file.get_ref().sync_all().await?;
+        if done == 0 || total.is_some_and(|t| t != done) { bail!("download incompleto: {done} bytes recebidos"); }
+        Ok(dest)
+    }
+
+    async fn finish(&self, job: &Job, part: &Path, dest: &Path) -> Result<()> {
+        let target = self.cfg.library.join(dest);
+        let dir = target.parent().context("destino inválido")?;
+        tokio::fs::create_dir_all(dir).await?;
+        if target.exists() { bail!("já existe na biblioteca: {}", dest.display()); }
+        if let Err(e) = tokio::fs::rename(part, &target).await {
+            if e.kind() != std::io::ErrorKind::CrossesDevices { return Err(e.into()); }
+            // Outro disco: copia com nome oculto para o Jellyfin nunca ver um arquivo pela metade.
+            let hidden = dir.join(format!(".{}.part", job.id));
+            let copied = async {
+                tokio::fs::copy(part, &hidden).await?;
+                tokio::fs::File::open(&hidden).await?.sync_all().await?;
+                tokio::fs::rename(&hidden, &target).await
+            }.await;
+            if let Err(e) = copied { let _ = tokio::fs::remove_file(&hidden).await; return Err(e.into()); }
+        }
+        // O arquivo já está salvo: se o aviso ao Jellyfin falhar, a importação continua valendo.
+        let warning = self.refresh_library().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}"));
+        tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
+        self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.status = Status::Done; });
+        Ok(())
+    }
+
+    async fn refresh_library(&self) -> Result<()> {
+        let key = self.cfg.jellyfin_key.as_deref().context("JELLYFIN_API_KEY não configurada")?;
+        self.jellyfin.post(format!("{}/Library/Refresh", self.cfg.jellyfin))
+            .header("Authorization", format!("MediaBrowser Token=\"{key}\""))
+            .send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Bytes livres e capacidade do disco dos downloads.
+    fn space(&self) -> Result<(u64, u64)> {
+        let s = rustix::fs::statvfs(&self.cfg.data)?;
+        Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
+    }
+}
+
+fn describe(e: reqwest::Error) -> String {
+    let mut text = e.to_string();
+    let mut cause = std::error::Error::source(&e);
+    while let Some(c) = cause { text = format!("{text}: {c}"); cause = c.source(); }
+    text
+}

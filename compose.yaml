@@ -1,0 +1,52 @@
+name: autoflix
+
+services:
+  caddy:
+    image: caddy:2
+    environment:
+      # Na VPS: o seu domínio, e o Caddy cuida do TLS. Aqui: http na porta 80 do contêiner.
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - caddy-data:/data
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:-8080}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${HTTPS_PORT:-8443}:443"
+    depends_on: [jellyfin, api]
+    restart: unless-stopped
+
+  jellyfin:
+    image: jellyfin/jellyfin:${JELLYFIN_VERSION:-12.4}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+    volumes:
+      # Banco e cache sempre em disco local, nunca no mount do rclone.
+      - ./jellyfin/config:/config:z
+      - ./jellyfin/cache:/cache:z
+      - ${MEDIA_PATH:-./media-teste}:/media:ro,z
+    ports:
+      # Acesso direto só desta máquina; de fora, sempre pelo Caddy.
+      - "127.0.0.1:${JELLYFIN_PORT:-8096}:8096"
+    restart: unless-stopped
+
+  api:
+    build: ./api
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      JELLYFIN_URL: http://jellyfin:8096
+      JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      LIBRARY_PATH: /media
+      DATA_PATH: /data
+      MIN_FREE_GB: ${MIN_FREE_GB:-30}
+    volumes:
+      - ./api-data:/data:z
+      - ${MEDIA_PATH:-./media-teste}:/media:z
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on: [jellyfin]
+    restart: unless-stopped
+
+volumes:
+  caddy-data:

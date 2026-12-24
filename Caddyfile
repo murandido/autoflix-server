@@ -1,0 +1,8 @@
+{$SITE_ADDRESS} {
+	handle /autoflix/* {
+		reverse_proxy api:8097
+	}
+	handle {
+		reverse_proxy jellyfin:8096
+	}
+}
