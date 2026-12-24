@@ -19,6 +19,7 @@ tracing-subscriber = "0.3.24"
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.30.0", features = ["v4"] }
 encoding_rs = "0.8.44"
+base64 = "0.22"
 
 [dev-dependencies]
 tempfile = "3.27.0"

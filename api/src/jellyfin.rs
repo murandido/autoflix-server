@@ -1,6 +1,7 @@
 //! O que o serviço ajusta no Jellyfin, com a chave de API.
 use crate::versions::Kind;
 use anyhow::{Context, Result};
+use base64::Engine;
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{Value, json};
 
@@ -18,6 +19,59 @@ impl Jellyfin {
         let res = self.call(Method::GET, "/Items")?.query(query).query(&[("fields", "Path,MediaSources,MediaStreams")]).send().await?.error_for_status()?;
         let mut all: Value = res.json().await?;
         Ok(match all["Items"].take() { Value::Array(items) => items, _ => vec![] })
+    }
+
+    async fn read(&self, path: &str) -> Result<Value> { Ok(self.call(Method::GET, path)?.send().await?.error_for_status()?.json().await?) }
+
+    /// Todos os filmes e episódios.
+    pub async fn videos(&self) -> Result<Vec<Value>> { self.items(&[("recursive", "true"), ("includeItemTypes", "Movie,Episode"), ("isMissing", "false")]).await }
+
+    pub async fn users(&self) -> Result<Vec<String>> {
+        Ok(self.read("/Users").await?.as_array().into_iter().flatten().filter_map(|u| u["Id"].as_str().map(Into::into)).collect())
+    }
+
+    /// Progresso, assistido e favorito de um usuário.
+    pub async fn marks(&self, item: &str, user: &str) -> Result<Value> { self.read(&format!("/UserItems/{item}/UserData?userId={user}")).await }
+
+    pub async fn set_marks(&self, item: &str, user: &str, marks: &Value) -> Result<()> {
+        let kept: serde_json::Map<_, _> = ["PlaybackPositionTicks", "PlayCount", "IsFavorite", "Played", "LastPlayedDate", "Likes", "Rating"].iter()
+            .filter(|k| !marks[**k].is_null()).map(|k| (k.to_string(), marks[*k].clone())).collect();
+        self.call(Method::POST, &format!("/UserItems/{item}/UserData?userId={user}"))?.json(&kept).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn details(&self, item: &str, user: &str) -> Result<Value> { self.read(&format!("/Items/{item}?userId={user}")).await }
+
+    pub async fn set_details(&self, item: &str, details: &Value) -> Result<()> {
+        let mut details = details.clone();
+        details["Id"] = item.into();
+        self.call(Method::POST, &format!("/Items/{item}"))?.json(&details).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// O formato e o conteúdo, em base64, que é como ele recebe de volta.
+    pub async fn image(&self, item: &str, kind: &str) -> Result<(String, String)> {
+        let res = self.call(Method::GET, &format!("/Items/{item}/Images/{kind}"))?.send().await?.error_for_status()?;
+        let format = res.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
+        Ok((format, base64::engine::general_purpose::STANDARD.encode(res.bytes().await?)))
+    }
+
+    pub async fn set_image(&self, item: &str, kind: &str, format: &str, base64: &str) -> Result<()> {
+        self.call(Method::POST, &format!("/Items/{item}/Images/{kind}"))?.header("Content-Type", format).body(base64.to_string()).send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// Se está varrendo a biblioteca.
+    pub async fn scanning(&self) -> Result<bool> {
+        let tasks = self.read("/ScheduledTasks").await?;
+        Ok(tasks.as_array().into_iter().flatten().any(|t| t["Key"] == "RefreshLibrary" && t["State"] != "Idle"))
+    }
+
+    /// O que está tocando agora: os títulos e os arquivos deles.
+    pub async fn playing(&self) -> Result<Vec<String>> {
+        let sessions = self.read("/Sessions").await?;
+        let on = sessions.as_array().into_iter().flatten().filter(|s| s["NowPlayingItem"].is_object());
+        Ok(on.flat_map(|s| [&s["NowPlayingItem"]["Id"], &s["PlayState"]["MediaSourceId"]]).filter_map(|v| v.as_str().map(Into::into)).collect())
     }
 
     pub async fn refresh(&self) -> Result<()> {

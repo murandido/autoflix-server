@@ -1,10 +1,10 @@
 //! Legendas em arquivo, guardadas ao lado do vídeo com o nome que o Jellyfin associa a ele.
-use crate::{ApiError, jobs::{Job, Queue, Status}, library::owns_copies, media::Media, versions::Kind};
+use crate::{ApiError, jobs::{Job, Queue, Status}, library::owns_copies, media::{Audio, Media}, versions::Kind};
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use encoding_rs::Encoding;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicU64, Ordering}}, time::Duration};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, atomic::Ordering}, time::Duration};
 
 const EXTENSIONS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
 /// O Jellyfin varre a biblioteca inteira; várias legendas seguidas pedem uma varredura só.
@@ -94,20 +94,33 @@ fn text(bytes: &[u8], tags: &Tags) -> Option<String> {
 
 /// Um episódio ou filme com os arquivos que podem receber legenda.
 #[derive(Serialize)]
-pub struct Shelf { label: String, season: Option<u16>, episode: Option<u16>, files: Vec<Edition> }
+pub struct Shelf {
+    pub label: String,
+    season: Option<u16>,
+    episode: Option<u16>,
+    pub files: Vec<Edition>,
+    /// Com que título e ano outro arquivo entra ao lado destes; o Jellyfin pode mostrar outro nome.
+    title: Option<String>,
+    year: Option<u16>,
+    #[serde(skip)]
+    pub media: Media,
+}
 
 #[derive(Serialize)]
-struct Edition {
-    path: PathBuf,
+pub struct Edition {
+    pub path: PathBuf,
+    pub audio: Option<Audio>,
     /// O que distingue este arquivo dos outros do mesmo título.
     edition: Option<String>,
     subtitles: Vec<Sidecar>,
     /// As versões menores deste arquivo, que levam as mesmas legendas.
     #[serde(skip)]
     copies: Vec<PathBuf>,
+    #[serde(skip)]
+    pub owns_copies: bool,
 }
 
-fn stem(video: &Path) -> String { video.file_stem().unwrap_or_default().to_string_lossy().into_owned() }
+pub fn stem(video: &Path) -> String { video.file_stem().unwrap_or_default().to_string_lossy().into_owned() }
 
 /// O que sobra do nome depois do que é igual em todos os arquivos do título.
 fn edition(media: &Media, file: &Path) -> Option<String> {
@@ -123,14 +136,14 @@ fn edition(media: &Media, file: &Path) -> Option<String> {
     (!rest.is_empty()).then(|| rest.into())
 }
 
-fn sidecars(names: &[String], video: &Path) -> Vec<Sidecar> {
+pub fn sidecars(names: &[String], video: &Path) -> Vec<Sidecar> {
     let stem = stem(video);
     let mut found: Vec<_> = names.iter().filter_map(|n| Sidecar::read(n, &stem)).collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
 }
 
-fn names_in(dir: &Path) -> Vec<String> {
+pub fn names_in(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect()
 }
 
@@ -177,18 +190,19 @@ impl Queue {
             let mut dirs: HashMap<PathBuf, Vec<String>> = HashMap::new();
             Ok(titles.into_iter().map(|(media, files)| {
                 let several = files.len() > 1;
-                let files = files.iter().map(|path| {
+                let files: Vec<Edition> = files.iter().map(|path| {
                     let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
                     let names = dirs.entry(dir).or_insert_with_key(|d| names_in(&library.join(d)));
                     let copied = matches!(media, Media::Episode { .. }) || owns_copies(&files, path);
                     Edition {
                         edition: several.then(|| edition(&media, path)).flatten(), subtitles: sidecars(names, path),
                         copies: Kind::ALL.iter().filter(|_| copied).map(|k| media.version_path(path, *k)).filter(|p| library.join(p).exists()).collect(),
-                        path: path.clone(),
+                        owns_copies: copied, audio: Audio::of(path), path: path.clone(),
                     }
                 }).collect();
                 let (season, episode) = match media { Media::Episode { season, episode, .. } => (Some(season), Some(episode)), _ => (None, None) };
-                Shelf { label: media.label(), season, episode, files }
+                let (title, year) = files.iter().find_map(|f| media.named_like(&f.path)).unzip();
+                Shelf { label: media.label(), season, episode, files, title, year: year.flatten(), media }
             }).collect())
         }).await?)
     }
@@ -290,11 +304,10 @@ impl Queue {
     }
 
     fn tell_jellyfin(self: Arc<Self>) {
-        static LAST: AtomicU64 = AtomicU64::new(0);
-        let mine = LAST.fetch_add(1, Ordering::Relaxed) + 1;
+        let mine = self.told.fetch_add(1, Ordering::Relaxed) + 1;
         tokio::spawn(async move {
             tokio::time::sleep(SETTLE).await;
-            if LAST.load(Ordering::Relaxed) != mine { return; }
+            if self.told.load(Ordering::Relaxed) != mine { return; }
             if let Err(e) = self.jellyfin.refresh().await { tracing::warn!("o Jellyfin não foi avisado das legendas: {e:#}"); }
         });
     }

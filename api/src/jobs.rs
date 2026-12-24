@@ -92,6 +92,8 @@ pub struct Queue {
     pub jobs: Mutex<HashMap<String, Entry>>,
     wake: Notify,
     pub wake_conversions: Notify,
+    /// Quantas vezes pediram para avisar o Jellyfin; só o último pedido avisa.
+    pub told: std::sync::atomic::AtomicU64,
     http: reqwest::Client,
     pub converter: reqwest::Client,
     pub jellyfin: Jellyfin,
@@ -131,7 +133,7 @@ impl Queue {
         let http = crate::net::download_client(cfg.allow_private)?;
         let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         let queue = Arc::new(Self {
-            cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(),
+            cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), told: Default::default(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
             loans: Default::default(), pc_seen: Default::default(),
         });

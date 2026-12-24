@@ -24,6 +24,19 @@ impl Audio {
     }
 
     pub fn of(file: &Path) -> Option<Self> { Self::read(&file.file_stem()?.to_string_lossy()).map(|(a, _)| a) }
+
+    /// O mesmo arquivo com outra etiqueta, ou sem nenhuma.
+    pub fn retag(file: &Path, new: Option<Self>) -> PathBuf {
+        let name = file.file_stem().unwrap_or_default().to_string_lossy();
+        let (title, rest) = match (Self::read(&name), name.rsplit_once(" - ")) {
+            (Some((_, rest)), Some((title, _))) => (title, rest),
+            _ => (&*name, ""),
+        };
+        let end = [new.map_or("", Self::label), rest].join(" ");
+        let end = if end.trim().is_empty() { String::new() } else { format!(" - {}", end.trim()) };
+        let ext = file.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        file.with_file_name(format!("{title}{end}{ext}"))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +109,21 @@ impl Media {
 }
 
 impl Media {
+    /// O título e o ano com que um arquivo novo cai na mesma pasta que `file` e vira versão dele.
+    /// `None` para o que foi guardado com outro padrão de nomes.
+    pub fn named_like(&self, file: &Path) -> Option<(String, Option<u16>)> {
+        let up = match self { Media::Movie { .. } => 1, Media::Episode { .. } => 2 };
+        let folder = file.ancestors().nth(up)?.file_name()?.to_str()?;
+        let dated = folder.strip_suffix(')').and_then(|f| f.rsplit_once(" (")).and_then(|(t, y)| Some((t.to_string(), Some(y.parse().ok()?))));
+        let (title, year) = dated.unwrap_or_else(|| (folder.into(), None));
+        let same = match self {
+            Media::Movie { .. } => Media::Movie { title: title.clone(), year, audio: None },
+            Media::Episode { season, episode, .. } => Media::Episode { title: title.clone(), year, season: *season, episode: *episode, audio: None },
+        }.library_path("x");
+        let begins = stem(file).strip_prefix(&stem(&same)).is_some_and(|rest| rest.is_empty() || rest.starts_with(" - "));
+        (same.parent() == file.parent() && begins).then_some((title, year))
+    }
+
     /// Se uma cópia de `original` vai aparecer junto dele, e não como outro título.
     pub fn groups_versions(&self, original: &Path) -> bool {
         let Media::Movie { .. } = self else { return true };
@@ -112,6 +140,8 @@ impl Media {
         Kind::ALL.iter().any(|k| path.starts_with(k.series_folder()) || name.ends_with(&format!(" - {}", k.label())) || tagged == Some(k.label()))
     }
 }
+
+fn stem(file: &Path) -> String { file.file_stem().unwrap_or_default().to_string_lossy().into_owned() }
 
 fn with_year(title: &str, year: Option<u16>) -> String {
     let title = clean(title);
@@ -173,6 +203,29 @@ mod tests {
         assert_eq!(v(&m, Kind::P1080), "movies/Dr. No/Dr. No - 1080p leve.mp4");
         let e = Media::Episode { title: "Dark".into(), year: Some(2017), season: 1, episode: 2, audio: None };
         assert_eq!(v(&e, Kind::P720), "series-720p/Dark (2017)/Season 01/Dark S01E02.mp4");
+    }
+
+    #[test]
+    fn a_tag_comes_and_goes_without_touching_the_rest_of_the_name() {
+        let to = |f: &str, a| Audio::retag(Path::new(f), a).to_string_lossy().into_owned();
+        assert_eq!(to("m/T (2007)/T (2007).mkv", Some(Audio::Dubbed)), "m/T (2007)/T (2007) - Dublado.mkv");
+        assert_eq!(to("T (2007) - Dublado.mkv", Some(Audio::Dual)), "T (2007) - Dual áudio.mkv");
+        assert_eq!(to("T (2007) - Dublado.mkv", None), "T (2007).mkv");
+        assert_eq!(to("T (2007) - 4K.mkv", Some(Audio::Dubbed)), "T (2007) - 4K - Dublado.mkv");
+        assert_eq!(to("T (2007) - 4K - Dublado.mkv", None), "T (2007) - 4K.mkv");
+        assert_eq!(to("T (2007) - Dublado Estendido.mkv", Some(Audio::Subtitled)), "T (2007) - Legendado Estendido.mkv");
+    }
+
+    #[test]
+    fn a_new_file_takes_the_name_of_the_folder_not_of_the_catalogue() {
+        let film = Media::Movie { title: "Matrix".into(), year: Some(1999), audio: None };
+        let like = |m: &Media, f: &str| m.named_like(Path::new(f));
+        assert_eq!(like(&film, "movies/The Matrix (1999)/The Matrix (1999) - Dublado.mkv"), Some(("The Matrix".into(), Some(1999))));
+        assert_eq!(like(&film, "movies/Mr. X/Mr. X.mkv"), Some(("Mr. X".into(), None)));
+        for odd in ["movies/The Matrix (1999)/matrix.1080p.mkv", "movies/solto.mkv", "movies/Box/The Matrix (1999)/The Matrix (1999).mkv"] { assert_eq!(like(&film, odd), None, "{odd}"); }
+        let ep = Media::Episode { title: "Dark".into(), year: None, season: 2, episode: 1, audio: None };
+        assert_eq!(like(&ep, "series/Dark (2017)/Season 02/Dark S02E01 - Dual áudio.mkv"), Some(("Dark".into(), Some(2017))));
+        assert_eq!(like(&ep, "series/Dark (2017)/S2/Dark S02E01.mkv"), None);
     }
 
     #[test]

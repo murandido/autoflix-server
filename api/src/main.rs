@@ -1,3 +1,4 @@
+mod carry;
 mod convert_queue;
 mod converter;
 mod jellyfin;
@@ -6,6 +7,7 @@ mod library;
 mod loans;
 mod media;
 mod net;
+mod retag;
 mod subtitles;
 mod uploads;
 mod versions;
@@ -126,6 +128,10 @@ async fn add_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(ta
 async fn remove_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(n): Query<Named>) -> Reply<StatusCode> {
     app.queue.remove_subtitle(&at.item, &at.file, &n.name).await.map(|()| StatusCode::NO_CONTENT)
 }
+async fn retag(State(app): State<App>, Json(r): Json<retag::Retag>) -> Reply<Response> {
+    let (changed, item) = app.queue.retag(r).await?;
+    Ok(Json(serde_json::json!({ "changed": changed, "item": item })).into_response())
+}
 async fn attach_subtitle(State(app): State<App>, Path(id): Path<String>, Query(tags): Query<subtitles::Tags>, bytes: Bytes) -> Reply<StatusCode> {
     app.queue.attach_subtitle(&id, &tags, &bytes).await.map(|()| StatusCode::NO_CONTENT)
 }
@@ -205,6 +211,7 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/estimate", post(estimate))
         .route("/autoflix/library/estimate", post(estimate_copies))
         .route("/autoflix/library/copies", post(add_copies))
+        .route("/autoflix/library/audio", put(retag))
         .route("/autoflix/library/subtitles", get(list_subtitles).put(add_subtitle).delete(remove_subtitle).layer(DefaultBodyLimit::max(loans::CHUNK)))
         .route("/autoflix/imports/{id}/subtitles", put(attach_subtitle).layer(DefaultBodyLimit::max(loans::CHUNK)))
         .route("/autoflix/uploads", post(start_upload))
@@ -290,6 +297,7 @@ async fn main() -> Result<()> {
     if var("ALLOW_LIVE_CONVERSION").as_deref() != Some("true") { tokio::spawn(keep_live_conversion_off(queue.jellyfin.clone())); }
     tokio::spawn(queue.clone().run_conversions());
     tokio::spawn(queue.clone().watch_loans());
+    tokio::spawn(queue.clone().resume_carries());
     tokio::spawn(queue.run());
     serve(app, var("LISTEN").unwrap_or("0.0.0.0:8097".into())).await
 }

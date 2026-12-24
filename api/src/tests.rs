@@ -29,6 +29,8 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
     let made = Made::default();
     let refreshed = Arc::new(AtomicUsize::new(0));
     let r = refreshed.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let lib = dir.path().join("lib");
     let files = serve(Router::new()
         .route("/Users/Me", get(|h: HeaderMap| async move {
             match h[AUTHORIZATION].to_str().unwrap() {
@@ -47,7 +49,20 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
             {"Id": "a", "Policy": {"EnableVideoPlaybackTranscoding": true, "Outra": 7}}, {"Id": "b", "Policy": {"EnableVideoPlaybackTranscoding": false}}])) }))
         .route("/Users/{id}/Policy", post(|State(made): State<Made>, Path(id): Path<String>, Json(b): Json<Value>| async move {
             made.lock().unwrap().push(json!({"user": id, "policy": b})); StatusCode::NO_CONTENT }))
-        .route("/Items", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move { Json(json!({"Items": shelf(&q)})) }))
+        .route("/Items", get(move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            let all = if q.get("includeItemTypes").is_some_and(|t| t == "Movie,Episode") { on_disk(&lib) } else { shelf(&q) };
+            Json(json!({"Items": all})) }))
+        .route("/Items/{id}", get(|Path(id): Path<String>| async move { Json(json!({"Id": id, "Name": "Corrigido", "ImageTags": {"Primary": "x"}})) })
+            .post(|State(made): State<Made>, Path(id): Path<String>, Json(b): Json<Value>| async move { made.lock().unwrap().push(json!({"details": id, "is": b})); StatusCode::NO_CONTENT }))
+        .route("/Items/{id}/Images/{kind}", get(|| async { ([("content-type", "image/png")], "capa") })
+            .post(|State(made): State<Made>, Path((id, _)): Path<(String, String)>, b: String| async move { made.lock().unwrap().push(json!({"image": id, "is": b})); StatusCode::NO_CONTENT }))
+        // O usuário "a" estava no meio de tudo que se chama "Velho (1999)".
+        .route("/UserItems/{id}/UserData", get(|Path(id): Path<String>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            Json(json!({"PlaybackPositionTicks": if id == code("/media/movies/Velho (1999)/Velho (1999).mkv") && q["userId"] == "a" { 5 } else { 0 }, "Key": "k"})) })
+            .post(|State(made): State<Made>, Path(id): Path<String>, Query(q): Query<std::collections::HashMap<String, String>>, Json(b): Json<Value>| async move {
+                made.lock().unwrap().push(json!({"marks": id, "user": q["userId"], "is": b})); StatusCode::NO_CONTENT }))
+        .route("/ScheduledTasks", get(|| async { Json(json!([{"Key": "RefreshLibrary", "State": "Idle"}])) }))
+        .route("/Sessions", get(|State(made): State<Made>| async move { Json(made.lock().unwrap().iter().filter(|m| m["NowPlayingItem"].is_object()).cloned().collect::<Vec<_>>()) }))
         .route("/filme.mkv", get(|| async { vec![7u8; 300_000] }))
         .route("/pagina.mkv", get(|| async { axum::response::Html("oi") }))
         .route("/lento.mkv", get(|| async {
@@ -57,7 +72,6 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
             });
             Body::from_stream(s)
         })).with_state(made.clone())).await;
-    let dir = tempfile::tempdir().unwrap();
     let cfg = Config {
         jellyfin: files.clone(), jellyfin_key: Some("k".into()), library: dir.path().join("lib"),
         data: dir.path().join("data"), min_free, max_staging, allow_private,
@@ -475,6 +489,23 @@ async fn restarting_the_server_is_not_the_pcs_fault() {
     assert_eq!((v.pc_tries, v.on_pc, v.for_pc()), (0, false, true));
 }
 
+/// Como o Jellyfin, faz do caminho o código do item.
+fn code(path: &str) -> String { path.bytes().map(|b| format!("{b:02x}")).collect() }
+
+/// Os vídeos que existem de verdade, cada um como um título.
+fn on_disk(lib: &std::path::Path) -> Vec<Value> {
+    let (mut found, mut dirs) = (vec![], vec![lib.to_path_buf()]);
+    while let Some(d) = dirs.pop() {
+        for p in std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()) {
+            if p.is_dir() { dirs.push(p); continue; }
+            if media::video_extension(&p.to_string_lossy()).is_none() { continue; }
+            let path = format!("/media/{}", p.strip_prefix(lib).unwrap().display());
+            found.push(json!({"Id": code(&path), "MediaSources": [{"Id": code(&path), "Path": path}]}));
+        }
+    }
+    found
+}
+
 /// A biblioteca do Jellyfin simulado: "f1" é um filme e "5e" uma série de dois episódios.
 fn shelf(q: &std::collections::HashMap<String, String>) -> Vec<Value> {
     let source = |path: &str, size: u64| json!({"Path": path, "Size": size, "RunTimeTicks": 80_000_000, "Bitrate": 20_000_000,
@@ -746,7 +777,7 @@ async fn a_subtitle_goes_beside_the_film_and_its_copies() {
     assert_eq!(e.subtitle("PUT", "library/subtitles", &new, SRT).await.0, 204);
     for v in ["", " - 720p"] { assert_eq!(std::fs::read_to_string(e.lib(&format!("movies/Velho (1999)/Velho (1999){v}.pt-BR.srt"))).unwrap(), SRT); }
     let list = e.subtitle("GET", "library/subtitles", &[("item", "f1")], "").await.1;
-    assert_eq!(list[0]["files"], json!([{"path": file, "edition": null, "subtitles": [{"name": "pt-BR.srt", "language": "pt-BR", "forced": false, "sdh": false}]}]));
+    assert_eq!(list[0]["files"], json!([{"path": file, "audio": null, "edition": null, "subtitles": [{"name": "pt-BR.srt", "language": "pt-BR", "forced": false, "sdh": false}]}]));
     // Só arquivos do próprio item, e só legendas.
     for other in ["movies/Velho (1999)/Velho (1999) - 720p.mp4", "../data/jobs.json"] {
         assert_eq!(e.subtitle("PUT", "library/subtitles", &[("item", "f1"), ("file", other), ("language", "pt-BR"), ("format", "srt")], SRT).await.0, 404);
@@ -830,4 +861,96 @@ async fn each_tagged_file_gets_its_own_copies() {
     assert_eq!(e.subtitle("PUT", "library/subtitles", &at, SRT).await.0, 204);
     assert!(e.lib("movies/Velho (1999)/Velho (1999) - Dublado 720p.pt-BR.srt").exists());
     assert!(!e.lib("movies/Velho (1999)/Velho (1999) - Legendado 720p.pt-BR.srt").exists());
+}
+
+impl Env {
+    async fn retag(&self, item: &str, files: &[&str], audio: Option<&str>) -> (u16, Value) {
+        let r = self.http.put(format!("{}/autoflix/library/audio", self.api)).header("Authorization", "admin")
+            .json(&json!({"item": item, "files": files, "audio": audio})).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    fn names(&self, dir: &str) -> Vec<String> {
+        let mut all: Vec<_> = std::fs::read_dir(self.lib(dir)).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    }
+}
+
+#[tokio::test]
+async fn a_tag_put_later_renames_the_video_its_copies_and_subtitles() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let (dir, file) = ("movies/Velho (1999)", "movies/Velho (1999)/Velho (1999).mkv");
+    e.stock(file);
+    e.copies("copies", json!({"item": "f1", "versions": ["720p"]})).await;
+    let id = e.call("GET", "", "admin", None).await.1[0]["id"].as_str().unwrap().to_string();
+    e.wait_versions(&id, "done").await;
+    e.subtitle("PUT", "library/subtitles", &[("item", "f1"), ("file", file), ("language", "pt-BR"), ("format", "srt")], SRT).await;
+    let shelf = e.subtitle("GET", "library/subtitles", &[("item", "f1")], "").await.1;
+    assert_eq!((&shelf[0]["title"], &shelf[0]["year"]), (&json!("Velho"), &json!(1999)));
+
+    let (refreshed, old) = (e.refreshed.load(Ordering::SeqCst), code("/media/movies/Velho (1999)/Velho (1999).mkv"));
+    // Quem está assistindo não perde o arquivo.
+    e.made.lock().unwrap().push(json!({"NowPlayingItem": {"Id": old}}));
+    assert_eq!(e.retag("f1", &[file], Some("dubbed")).await.0, 409);
+    e.made.lock().unwrap().clear();
+    assert_eq!(e.retag("f1", &[file], Some("dubbed")).await.1["changed"], 1);
+    // O progresso, o nome e a capa vão para o item novo.
+    let new = code("/media/movies/Velho (1999)/Velho (1999) - Dublado.mkv");
+    let made = std::mem::take(&mut *e.made.lock().unwrap());
+    assert!(made.contains(&json!({"marks": new, "user": "a", "is": {"PlaybackPositionTicks": 5}})), "{made:?}");
+    assert!(made.contains(&json!({"details": new, "is": {"Id": new, "Name": "Corrigido", "ImageTags": {"Primary": "x"}}})), "{made:?}");
+    assert!(made.contains(&json!({"image": new, "is": "Y2FwYQ=="})), "{made:?}");
+    assert!(!made.iter().any(|m| m["user"] == "b"), "{made:?}");
+    assert_eq!(std::fs::read_dir(e.dir.path().join("data/carry")).unwrap().count(), 0);
+    assert_eq!(e.names(dir), ["Velho (1999) - Dublado 720p.mp4", "Velho (1999) - Dublado 720p.pt-BR.srt", "Velho (1999) - Dublado.mkv", "Velho (1999) - Dublado.pt-BR.srt"]);
+    // A lista de importações acompanha.
+    let job = e.call("GET", &format!("/{id}"), "admin", None).await.1;
+    assert_eq!((&job["path"], &job["media"]["audio"]), (&json!("movies/Velho (1999)/Velho (1999) - Dublado.mkv"), &json!("dubbed")));
+    assert!(e.refreshed.load(Ordering::SeqCst) > refreshed, "o Jellyfin fica sabendo");
+    assert_eq!(e.retag("f1", &[file], Some("dual")).await.0, 404, "o nome antigo não existe mais");
+}
+
+#[tokio::test]
+async fn a_tag_never_writes_over_another_file() {
+    let e = env(true, 0).await;
+    let (dir, dub, leg) = ("movies/Velho (1999)", "movies/Velho (1999)/Velho (1999) - Dublado.mkv", "movies/Velho (1999)/Velho (1999) - Legendado.mkv");
+    for f in [dub, leg] { e.stock(f); }
+    assert_eq!(e.retag("f6", &[dub], Some("subtitled")).await.0, 409);
+    // Os que o Jellyfin ainda não viu também contam: outro vídeo, e uma legenda perdida.
+    for f in ["Velho (1999) - Dual áudio.mp4", "Velho (1999) - Dual áudio.en.srt"] {
+        let stray = format!("{dir}/{f}");
+        e.stock(&stray);
+        if f.ends_with("srt") { e.stock(&format!("{dir}/Velho (1999) - Dublado.en.srt")); }
+        let before = e.names(dir);
+        assert_eq!(e.retag("f6", &[dub], Some("dual")).await.0, 409, "{f}");
+        assert_eq!(e.names(dir), before);
+        std::fs::remove_file(e.lib(&stray)).unwrap();
+    }
+    assert_eq!(e.retag("f6", &["../data/jobs.json"], None).await.0, 404);
+    assert_eq!(e.retag("f6", &[dub], Some("dubbed")).await.1["changed"], 0);
+    assert_eq!(e.retag("f6", &[dub], None).await.0, 200);
+    assert_eq!(e.names(dir), ["Velho (1999) - Legendado.mkv", "Velho (1999).en.srt", "Velho (1999).mkv"]);
+}
+
+#[tokio::test]
+async fn a_whole_series_gets_its_tag_at_once() {
+    let e = env(true, 0).await;
+    let files = ["series/Dark/S01E01.mkv", "series/Dark/S01E02.mkv"];
+    for f in files { e.stock(f); }
+    e.stock("series-720p/Dark/S01E02.mp4");
+    assert_eq!(e.retag("5e", &files, Some("subtitled")).await.1, json!({"changed": 2, "item": "5e"}));
+    assert_eq!(e.names("series/Dark"), ["S01E01 - Legendado.mkv", "S01E02 - Legendado.mkv"]);
+    assert_eq!(e.names("series-720p/Dark"), ["S01E02 - Legendado.mp4"]);
+}
+
+#[tokio::test]
+async fn a_video_still_being_converted_keeps_its_name() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let file = "movies/Velho (1999)/Velho (1999).mkv";
+    e.stock(file);
+    e.copies("copies", json!({"item": "f1", "versions": ["720p"], "prefer_pc": true})).await;
+    assert_eq!(e.retag("f1", &[file], Some("dubbed")).await.0, 409);
+    assert!(e.lib(file).exists());
 }
