@@ -6,6 +6,7 @@ mod library;
 mod loans;
 mod media;
 mod net;
+mod uploads;
 mod versions;
 
 use anyhow::{Context, Result};
@@ -111,6 +112,21 @@ async fn receive(State(app): State<App>, Path(loan): Path<String>, Query(at): Qu
     };
     Ok((code, Json(serde_json::json!({ "received": received }))).into_response())
 }
+async fn start_upload(State(app): State<App>, Json(new): Json<uploads::NewUpload>) -> Reply<Response> {
+    new.media.validate().map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    if !new.versions.is_empty() && app.queue.cfg.converter.is_none() { return Err(ApiError(StatusCode::BAD_REQUEST, "este servidor não faz versões menores".into())); }
+    Ok((StatusCode::CREATED, Json(app.queue.add_upload(new)?)).into_response())
+}
+async fn uploaded(State(app): State<App>, Path(id): Path<String>) -> Reply<Response> {
+    Ok(Json(serde_json::json!({ "received": app.queue.uploaded(&id).await?, "chunk": loans::CHUNK })).into_response())
+}
+async fn upload(State(app): State<App>, Path(id): Path<String>, Query(at): Query<Offset>, bytes: Bytes) -> Reply<Response> {
+    let (code, received) = match app.queue.upload(&id, at.offset, &bytes).await? {
+        Ok(n) => (StatusCode::OK, n),
+        Err(n) => (StatusCode::CONFLICT, n),
+    };
+    Ok((code, Json(serde_json::json!({ "received": received }))).into_response())
+}
 async fn finish(State(app): State<App>, Path(loan): Path<String>, Json(f): Json<loans::Finish>) -> Reply<StatusCode> {
     app.queue.finish_loan(&loan, f.size).await.map(|()| StatusCode::NO_CONTENT)
 }
@@ -172,6 +188,8 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/estimate", post(estimate))
         .route("/autoflix/library/estimate", post(estimate_copies))
         .route("/autoflix/library/copies", post(add_copies))
+        .route("/autoflix/uploads", post(start_upload))
+        .route("/autoflix/uploads/{id}", get(uploaded).put(upload).layer(DefaultBodyLimit::max(loans::CHUNK)))
         .route("/autoflix/loans", post(claim))
         .route("/autoflix/loans/{loan}", get(received).delete(give_back))
         .route("/autoflix/loans/{loan}/progress", post(beat))

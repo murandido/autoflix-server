@@ -610,3 +610,114 @@ async fn a_file_above_the_cap_still_comes_in_alone() {
     let id = e.import("filme.mkv", "Enorme").await;
     e.wait(&id, "done").await;
 }
+
+const PIECE: usize = loans::CHUNK;
+
+impl Env {
+    async fn send(&self, name: &str, size: usize, media: Value) -> (u16, Value) {
+        let r = self.http.post(format!("{}/autoflix/uploads", self.api)).header("Authorization", "admin")
+            .json(&json!({"name": name, "size": size, "media": media, "versions": ["720p"]})).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn piece(&self, id: &str, offset: usize, bytes: Vec<u8>) -> (u16, Value) {
+        let r = self.http.put(format!("{}/autoflix/uploads/{id}?offset={offset}", self.api)).header("Authorization", "admin").body(bytes).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn arrived(&self, id: &str) -> (u16, Value) {
+        let r = self.http.get(format!("{}/autoflix/uploads/{id}", self.api)).header("Authorization", "admin").send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn a_file_from_the_computer_arrives_in_pieces() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    assert_eq!(e.send("nota.txt", 5, film("A")).await.0, 400);
+    assert_eq!(e.send("a.mkv", 0, film("A")).await.0, 400);
+    let (s, v) = e.send("Meu.Filme.MKV", 9, film("A")).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!((s, &v["status"]), (201, &json!("uploading")));
+    assert_eq!(e.piece(&id, 0, b"meio".to_vec()).await, (200, json!({"received": 4})));
+    assert_eq!(e.piece(&id, 0, b"meio".to_vec()).await, (409, json!({"received": 4})), "o app se acerta pelo que já chegou");
+    assert_eq!(e.piece(&id, 4, b"grande demais".to_vec()).await.0, 413);
+    assert_eq!(e.arrived(&id).await.1["received"], 4);
+    assert_eq!(e.piece(&id, 4, b" filme".to_vec()[..5].to_vec()).await.0, 200);
+    e.wait_versions(&id, "done").await;
+    assert_eq!(std::fs::read(e.lib("movies/A (2026)/A (2026).mkv")).unwrap(), b"meio film");
+    assert!(e.lib("movies/A (2026)/A (2026) - 720p.mp4").exists());
+    assert_eq!(e.partials(), 0);
+    assert_eq!(e.arrived(&id).await.0, 404);
+    assert_eq!(e.send("outro.mkv", 9, film("A")).await.0, 409, "não troca o que já está lá");
+}
+
+#[tokio::test]
+async fn uploads_need_an_administrator_and_a_real_video() {
+    let (url, _) = fake_converter("ilegivel").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let r = e.http.put(format!("{}/autoflix/uploads/x?offset=0", e.api)).header("Authorization", "comum").body("x").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let id = e.send("a.mkv", 3, film("A")).await.1["id"].as_str().unwrap().to_string();
+    e.piece(&id, 0, b"lix".to_vec()).await;
+    assert!(e.wait(&id, "failed").await["error"].as_str().unwrap().contains("legível"));
+    assert!(!e.lib("movies/A (2026)").exists());
+    assert_eq!(e.partials(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_an_upload_frees_its_place_for_the_next() {
+    let e = env_capped(true, 0, None, LONG, LONG, 10).await;
+    let new = |t: &'static str| json!({"type": "movie", "title": t, "year": 2026});
+    let start = async |t| {
+        let r = e.http.post(format!("{}/autoflix/uploads", e.api)).header("Authorization", "admin").json(&json!({"name": "a.mkv", "size": 8, "media": new(t)})).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let (a, b) = (start("A").await, start("B").await);
+    assert_eq!(e.piece(&a, 0, b"1234".to_vec()).await.0, 200);
+    assert_eq!(e.piece(&b, 0, b"1234".to_vec()).await.0, 507, "os dois juntos passam do teto");
+    e.call("DELETE", &format!("/{a}"), "admin", None).await;
+    assert_eq!(e.partials(), 0);
+    assert_eq!(e.piece(&a, 4, b"5678".to_vec()).await.0, 404);
+    assert_eq!(e.piece(&b, 0, b"12345678".to_vec()).await.0, 200);
+    e.wait(&b, "done").await;
+}
+
+#[tokio::test]
+async fn an_upload_survives_a_server_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
+        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false };
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into() }).unwrap();
+    let new = |title: &str, size: usize| uploads::NewUpload { name: "a.mkv".into(), size: size as u64, media: serde_json::from_value(film(title)).unwrap(), versions: vec![], prefer_pc: false };
+
+    let q = open();
+    let half = q.add_upload(new("Metade", PIECE + 5)).map_err(|e| e.1).unwrap().id;
+    q.upload(&half, 0, &vec![1; PIECE]).await.map_err(|e| e.1).unwrap().unwrap();
+    // Um pedaço que ficou pela metade quando a luz caiu.
+    std::fs::OpenOptions::new().append(true).open(q.upload_part(&half)).unwrap().set_len(PIECE as u64 + 3).unwrap();
+    std::fs::write(dir.path().join("staging/velho.upload"), "x").unwrap();
+    drop(q);
+    let q = open();
+    assert_eq!(q.get(&half).unwrap().downloaded, PIECE as u64);
+    assert_eq!(q.uploaded(&half).await.map_err(|e| e.1).unwrap(), PIECE as u64);
+    assert!(!dir.path().join("staging/velho.upload").exists());
+
+    // Chegou inteiro, e o servidor caiu antes de guardar.
+    let whole = q.add_upload(new("Inteiro", 4)).map_err(|e| e.1).unwrap().id;
+    std::fs::write(q.upload_part(&whole), "tudo").unwrap();
+    q.update(&whole, true, |j| j.downloaded = 4);
+    // Já estava guardado, e o servidor caiu antes de anotar.
+    let kept = q.add_upload(new("Guardado", 4)).map_err(|e| e.1).unwrap().id;
+    q.update(&kept, true, |j| j.status = jobs::Status::Processing);
+    std::fs::create_dir_all(dir.path().join("lib/movies/Guardado (2026)")).unwrap();
+    std::fs::write(dir.path().join("lib/movies/Guardado (2026)/Guardado (2026).mkv"), "tudo").unwrap();
+    drop(q);
+    let q = open();
+    tokio::spawn(q.clone().run());
+    for id in [&whole, &kept] {
+        for _ in 0..200 { if q.get(id).unwrap().status == jobs::Status::Done { break; } tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(q.get(id).unwrap().status, jobs::Status::Done, "{:?}", q.get(id).unwrap().error);
+    }
+    assert_eq!(std::fs::read(dir.path().join("lib/movies/Inteiro (2026)/Inteiro (2026).mkv")).unwrap(), b"tudo");
+}

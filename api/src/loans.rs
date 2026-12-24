@@ -223,6 +223,7 @@ impl Queue {
                 tracing::info!("um PC sumiu no meio de uma conversão; ela voltou para a fila");
                 self.give_back(&token, false, true);
             }
+            self.drop_forgotten_uploads();
             self.wake_conversions.notify_one();
         }
     }

@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -16,10 +16,10 @@ const PROC: u64 = if cfg!(test) { 0x9fa0 } else { FUSE };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Status { Queued, WaitingSpace, Downloading, Processing, Done, Failed, Cancelled }
+pub enum Status { Queued, WaitingSpace, Downloading, Uploading, Processing, Done, Failed, Cancelled }
 
 impl Status {
-    fn finished(self) -> bool {
+    pub fn finished(self) -> bool {
         matches!(self, Status::Done | Status::Failed | Status::Cancelled)
     }
     /// Ocupa a máquina ou vai ocupar já. Esperar espaço não conta: as conversões podem seguir.
@@ -32,6 +32,9 @@ pub struct Job {
     /// De onde baixar; `None` para o que já estava na biblioteca.
     #[serde(default)]
     pub url: Option<Url>,
+    /// A extensão do arquivo, quando ele vem de um computador e não de um link.
+    #[serde(default)]
+    pub upload: Option<String>,
     pub media: Media,
     pub status: Status,
     pub downloaded: u64,
@@ -50,14 +53,28 @@ pub struct Job {
     pub source: Option<Probe>,
 }
 
+impl Job {
+    pub fn new(media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Self> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
+        Ok(Self {
+            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, media, status: Status::Queued,
+            downloaded: 0, total: None, error: None, path: None, created_at: now,
+            versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
+            prefer_pc, source: None,
+        })
+    }
+}
+
 pub struct Entry {
     pub job: Job,
     pub cancel: CancellationToken,
     /// Desde quando as versões esperam por um PC.
     pub waiting_since: Instant,
+    /// O envio de um computador que já tem lugar no disco.
+    pub incoming: Option<Incoming>,
 }
 impl Entry {
-    fn new(job: Job) -> Self { Self { job, cancel: CancellationToken::new(), waiting_since: Instant::now() } }
+    fn new(job: Job) -> Self { Self { job, cancel: CancellationToken::new(), waiting_since: Instant::now(), incoming: None } }
 }
 
 pub enum Removal { Cancelled, Removed, Busy, NotFound }
@@ -100,7 +117,10 @@ impl Queue {
             Err(e) => return Err(e.into()),
         };
         let jobs = saved.into_iter().map(|mut job| {
-            if !job.status.finished() { job.status = Status::Queued; job.downloaded = 0; }
+            let sending = job.upload.is_some() && matches!(job.status, Status::Uploading | Status::Processing);
+            // Já tinha chegado inteiro: falta só guardar, e o computador não volta mais.
+            if sending { if job.status == Status::Processing { job.downloaded = job.total.unwrap_or(0); } job.status = Status::Uploading; }
+            else if !job.status.finished() { job.status = Status::Queued; job.downloaded = 0; }
             for v in &mut job.versions {
                 // Quem parou foi o servidor, então não conta como desistência do PC.
                 if v.on_pc && !v.status.finished() { v.pc_tries = v.pc_tries.saturating_sub(1); }
@@ -110,21 +130,29 @@ impl Queue {
         }).collect();
         let http = crate::net::download_client(cfg.allow_private)?;
         let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
-        Ok(Arc::new(Self {
+        let queue = Arc::new(Self {
             cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
             loans: Default::default(), pc_seen: Default::default(),
-        }))
+        });
+        let mut jobs = queue.jobs.lock().unwrap();
+        for e in jobs.values_mut().filter(|e| e.job.status == Status::Uploading) {
+            let whole = e.job.total == Some(e.job.downloaded);
+            e.incoming = if whole { Some(Incoming::whole(e.job.downloaded)) } else { queue.resume_upload(&e.job.id) };
+            if !whole { e.job.downloaded = e.incoming.as_ref().map_or(0, Incoming::resumed_at); }
+        }
+        // Sobras de envios que já acabaram.
+        for f in std::fs::read_dir(&staging)?.flatten() {
+            let p = f.path();
+            let known = p.file_stem().is_some_and(|s| jobs.get(&*s.to_string_lossy()).is_some_and(|e| e.incoming.is_some()));
+            if p.extension().is_some_and(|e| e == "upload") && !known { std::fs::remove_file(p)?; }
+        }
+        drop(jobs);
+        Ok(queue)
     }
 
     pub fn add(&self, url: Url, media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Job> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        let job = Job {
-            id: uuid::Uuid::new_v4().to_string(), url: Some(url), media, status: Status::Queued,
-            downloaded: 0, total: None, error: None, path: None, created_at: now,
-            versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
-            prefer_pc, source: None,
-        };
+        let job = Job { url: Some(url), ..Job::new(media, versions, prefer_pc)? };
         self.insert(&mut self.jobs.lock().unwrap(), vec![job.clone()])?;
         self.wake.notify_one();
         Ok(job)
@@ -160,7 +188,12 @@ impl Queue {
                 Removal::Cancelled
             }
             s if s.finished() => { jobs.remove(id); Removal::Removed }
-            _ => { e.job.status = Status::Cancelled; e.cancel.cancel(); Removal::Cancelled }
+            s => {
+                e.job.status = Status::Cancelled;
+                e.cancel.cancel();
+                if s == Status::Uploading { let _ = std::fs::remove_file(self.upload_part(id)); }
+                Removal::Cancelled
+            }
         };
         self.save(&jobs)?;
         self.wake_conversions.notify_one();
@@ -180,7 +213,7 @@ impl Queue {
     }
 
     /// Altera a importação, a menos que ela já tenha terminado ou sido cancelada.
-    fn update(&self, id: &str, persist: bool, f: impl FnOnce(&mut Job)) -> bool {
+    pub fn update(&self, id: &str, persist: bool, f: impl FnOnce(&mut Job)) -> bool {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(e) = jobs.get_mut(id).filter(|e| !e.job.status.finished()) else { return false };
         f(&mut e.job);
@@ -189,6 +222,7 @@ impl Queue {
     }
 
     pub async fn run(self: Arc<Self>) {
+        self.take_in_what_arrived();
         loop {
             let next = {
                 let jobs = self.jobs.lock().unwrap();
@@ -291,8 +325,12 @@ impl Queue {
         Ok(dest)
     }
 
-    async fn finish(&self, job: &Job, part: &Path, dest: &Path) -> Result<()> {
+    pub async fn finish(&self, job: &Job, part: &Path, dest: &Path) -> Result<()> {
         self.place(&job.id, part, dest).await?;
+        self.settle(job, dest).await
+    }
+
+    pub async fn settle(&self, job: &Job, dest: &Path) -> Result<()> {
         // O arquivo já está salvo: se o aviso ao Jellyfin falhar, a importação continua valendo.
         let warning = self.jellyfin.refresh().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}"));
         tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
@@ -339,7 +377,7 @@ impl Queue {
         let Ok(library) = device(&self.cfg.library) else { return false };
         // No contêiner a pasta é sempre um ponto de montagem; o que muda é o tipo do que está nela.
         let kind = rustix::fs::statfs(&self.cfg.library).map(|s| s.f_type as u64);
-        device(&self.cfg.data).is_ok_and(|data| data != library) && kind.is_ok_and(|k| matches!(k, FUSE | PROC))
+        device(&self.cfg.data).is_ok_and(|data| data != library) && kind.is_ok_and(|k| k == FUSE || k == PROC)
     }
 
     pub async fn library_mounted(&self) {
@@ -374,8 +412,9 @@ impl Queue {
     /// Bytes livres e capacidade do disco dos downloads.
     /// O que as outras importações e as conversões em andamento ocupam ou vão ocupar.
     pub fn reserved(&self, jobs: &HashMap<String, Entry>, except: &str) -> u64 {
-        jobs.values().map(|Entry { job, .. }| {
-            let own = matches!(job.status, Status::Downloading | Status::Processing) && job.id != except;
+        jobs.values().map(|Entry { job, incoming, .. }| {
+            let arriving = matches!(job.status, Status::Downloading | Status::Processing) || (job.status == Status::Uploading && incoming.is_some());
+            let own = arriving && job.id != except;
             let import = if own { job.total.unwrap_or(0).max(job.downloaded) } else { 0 };
             let versions = job.versions.iter().filter(|v| v.status == VersionStatus::Converting);
             versions.filter_map(|v| v.estimate).fold(import, u64::saturating_add)
