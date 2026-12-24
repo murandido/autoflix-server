@@ -2,7 +2,7 @@
 //! Só recebe pedidos da fila e trabalha num arquivo por vez.
 use crate::{ApiError, versions::{Kind, Probe}};
 use anyhow::{Context, Result, bail, ensure};
-use axum::{Json, Router, body::Body, extract::State, http::StatusCode, response::Response, routing::post};
+use axum::{Json, Router, body::Body, extract::State, http::StatusCode, response::Response, routing::{get, post}};
 use serde::{Deserialize, Serialize};
 use std::{path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncBufReadExt, BufReader}, process::Command, sync::{Semaphore, mpsc}};
@@ -30,7 +30,7 @@ impl Converter {
     }
 
     pub fn router(self) -> Router {
-        Router::new().route("/probe", post(probe)).route("/convert", post(convert)).with_state(self)
+        Router::new().route("/health", get(|| async { "ok" })).route("/probe", post(probe)).route("/convert", post(convert)).with_state(self)
     }
 
     fn readable(&self, path: &Path) -> Result<PathBuf> {

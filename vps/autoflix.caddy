@@ -1,0 +1,8 @@
+autoflix.emioitenta.com.br {
+	handle /autoflix/* {
+		reverse_proxy autoflix-api:8097
+	}
+	handle {
+		reverse_proxy autoflix-jellyfin:8096
+	}
+}

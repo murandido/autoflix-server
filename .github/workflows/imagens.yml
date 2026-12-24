@@ -1,0 +1,55 @@
+name: Imagens
+
+# Testa e publica as imagens da VPS, que é ARM. A versão segue o formato que o Projerchestral
+# sabe ordenar, e as duas imagens saem sempre com a mesma.
+on:
+  push:
+    branches: [main, google-drive]
+    paths: ["api/**", ".github/workflows/imagens.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: imagens-${{ github.ref }}
+
+jobs:
+  publicar:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Testes
+        run: docker run --rm -v "$PWD/api:/src" -w /src rust:1-slim-trixie sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake make gcc g++ >/dev/null && CARGO_TARGET_DIR=/tmp/target cargo test --locked'
+      - name: Versão
+        run: echo "TAG=build-$GITHUB_RUN_NUMBER-${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: api
+          target: converter
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository_owner }}/autoflix-converter:${{ env.TAG }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: api
+          target: api
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository_owner }}/autoflix-api:${{ env.TAG }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+      - run: echo "Publicada a versão \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"

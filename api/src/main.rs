@@ -217,6 +217,12 @@ async fn keep_live_conversion_off(jellyfin: Jellyfin) {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        // O Docker roda isto dentro do contêiner, que não tem curl.
+        let url = std::env::args().nth(2).context("informe o endereço")?;
+        reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build()?.get(url).send().await?.error_for_status()?;
+        return Ok(());
+    }
     let library: PathBuf = var("LIBRARY_PATH").context("defina LIBRARY_PATH")?.into();
     let data: PathBuf = var("DATA_PATH").context("defina DATA_PATH")?.into();
     if std::env::args().nth(1).as_deref() == Some("converter") {
