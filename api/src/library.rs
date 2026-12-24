@@ -1,5 +1,5 @@
 //! Versões menores do que já está na biblioteca: acha os arquivos pelo Jellyfin e os põe na fila.
-use crate::{convert_queue::Version, jobs::{Job, Queue, Status}, media::Media, versions::{Kind, Probe}};
+use crate::{convert_queue::Version, jobs::{Job, Queue, Status}, media::{Audio, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,7 +26,7 @@ impl Title {
 impl Queue {
     /// Os originais atrás de um item: o próprio filme ou episódio, ou todos os de uma série ou temporada.
     async fn titles(&self, item: &str) -> Result<Vec<Title>> {
-        Ok(self.items_behind(item).await?.iter().filter_map(|i| self.title(i)).collect())
+        Ok(self.items_behind(item).await?.iter().flat_map(|i| self.titles_in(i)).collect())
     }
 
     /// Os arquivos originais de cada título, do maior para o menor.
@@ -63,10 +63,12 @@ impl Queue {
         Ok(original.and_then(|s| s["Id"].as_str()).unwrap_or(id).into())
     }
 
-    fn title(&self, item: &Value) -> Option<Title> {
-        let media = media_of(item)?;
-        let (path, source) = self.originals(item).into_iter().next()?;
-        Some(Title { media, size: std::fs::metadata(self.cfg.library.join(&path)).ok()?.len(), path, probe: known(source)? })
+    /// O maior arquivo sem etiqueta e o de cada etiqueta: são os que têm cópias próprias.
+    fn titles_in(&self, item: &Value) -> Vec<Title> {
+        let Some(media) = media_of(item) else { return vec![] };
+        with_copies(self.originals(item)).into_iter().filter_map(|(path, source)| Some(Title {
+            media: media.clone(), size: std::fs::metadata(self.cfg.library.join(&path)).ok()?.len(), path, probe: known(source)?,
+        })).collect()
     }
 
     /// Um item pode já reunir cópias; aqui, só o que não foi feito por este serviço, o maior primeiro.
@@ -132,12 +134,23 @@ impl Queue {
     }
 }
 
+/// De cada etiqueta, e dos sem etiqueta, só o primeiro: as cópias dos outros teriam o mesmo nome.
+fn with_copies<T>(originals: Vec<(PathBuf, T)>) -> Vec<(PathBuf, T)> {
+    let mut seen = vec![];
+    originals.into_iter().filter(|(p, _)| { let tag = Audio::of(p); !seen.contains(&tag) && { seen.push(tag); true } }).collect()
+}
+
+/// Se as cópias deste título são deste arquivo, entre todos os `files`, do maior para o menor.
+pub fn owns_copies(files: &[PathBuf], file: &Path) -> bool {
+    files.iter().find(|f| Audio::of(f) == Audio::of(file)).is_some_and(|f| f == file)
+}
+
 fn media_of(item: &Value) -> Option<Media> {
     let text = |k: &str| item[k].as_str().map(String::from);
     let number = |k: &str| item[k].as_u64().and_then(|n| u16::try_from(n).ok());
     Some(match item["Type"].as_str()? {
-        "Movie" => Media::Movie { title: text("Name")?, year: number("ProductionYear") },
-        "Episode" => Media::Episode { title: text("SeriesName")?, year: None, season: number("ParentIndexNumber")?, episode: number("IndexNumber")? },
+        "Movie" => Media::Movie { title: text("Name")?, year: number("ProductionYear"), audio: None },
+        "Episode" => Media::Episode { title: text("SeriesName")?, year: None, season: number("ParentIndexNumber")?, episode: number("IndexNumber")?, audio: None },
         _ => return None,
     })
 }

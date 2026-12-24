@@ -1,5 +1,5 @@
 //! Legendas em arquivo, guardadas ao lado do vídeo com o nome que o Jellyfin associa a ele.
-use crate::{ApiError, jobs::{Job, Queue, Status}, media::Media, versions::Kind};
+use crate::{ApiError, jobs::{Job, Queue, Status}, library::owns_copies, media::Media, versions::Kind};
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use encoding_rs::Encoding;
@@ -177,11 +177,10 @@ impl Queue {
             let mut dirs: HashMap<PathBuf, Vec<String>> = HashMap::new();
             Ok(titles.into_iter().map(|(media, files)| {
                 let several = files.len() > 1;
-                let files = files.iter().enumerate().map(|(i, path)| {
+                let files = files.iter().map(|path| {
                     let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
                     let names = dirs.entry(dir).or_insert_with_key(|d| names_in(&library.join(d)));
-                    // As cópias de um filme são sempre do maior arquivo, que vem primeiro.
-                    let copied = i == 0 || matches!(media, Media::Episode { .. });
+                    let copied = matches!(media, Media::Episode { .. }) || owns_copies(&files, path);
                     Edition {
                         edition: several.then(|| edition(&media, path)).flatten(), subtitles: sidecars(names, path),
                         copies: Kind::ALL.iter().filter(|_| copied).map(|k| media.version_path(path, *k)).filter(|p| library.join(p).exists()).collect(),
@@ -347,10 +346,10 @@ mod tests {
 
     #[test]
     fn editions_are_what_tells_the_files_apart() {
-        let film = Media::Movie { title: "T".into(), year: Some(2007) };
+        let film = Media::Movie { title: "T".into(), year: Some(2007), audio: None };
         assert_eq!(edition(&film, Path::new("movies/T (2007)/T (2007) - Dublado.mkv")).as_deref(), Some("Dublado"));
         assert_eq!(edition(&film, Path::new("movies/T (2007)/T (2007).mkv")), None);
-        let ep = Media::Episode { title: "D".into(), year: None, season: 1, episode: 2 };
+        let ep = Media::Episode { title: "D".into(), year: None, season: 1, episode: 2, audio: None };
         assert_eq!(edition(&ep, Path::new("series/D/S/D S01E02 - Dublado.mkv")).as_deref(), Some("Dublado"));
     }
 }

@@ -166,7 +166,7 @@ async fn unfinished_imports_restart_after_a_reboot() {
     let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
-    let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None }, &[], false).unwrap();
+    let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, &[], false).unwrap();
     std::fs::write(dir.path().join("staging/velho.part"), "x").unwrap();
     drop(q);
     let q = Queue::open(cfg, c).unwrap();
@@ -787,4 +787,47 @@ async fn a_subtitle_sent_with_the_video_arrives_with_it() {
     e.subtitle("PUT", &format!("imports/{id}/subtitles"), &tags, SRT).await;
     e.call("DELETE", &format!("/{id}"), "admin", None).await;
     assert_eq!(e.partials(), 0, "cancelar leva a legenda junto");
+}
+
+#[tokio::test]
+async fn dubbed_and_subtitled_files_are_versions_of_one_title() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let tagged = |audio: &str| { let mut m = film("A"); m["audio"] = json!(audio); m };
+    let mut ids = vec![];
+    // Um não atrapalha o outro nem a caminho; o mesmo duas vezes, sim.
+    for (audio, body) in [("dubbed", "dub!"), ("subtitled", "leg!")] {
+        let (code, job) = e.send("a.mkv", 4, tagged(audio)).await;
+        assert_eq!((code, &job["media"]["audio"]), (201, &json!(audio)));
+        assert_eq!(e.send("a.mkv", 4, tagged(audio)).await.0, 409);
+        ids.push((job["id"].as_str().unwrap().to_string(), body));
+    }
+    let tags = [("language", "pt-BR"), ("format", "srt")];
+    assert_eq!(e.subtitle("PUT", &format!("imports/{}/subtitles", ids[1].0), &tags, SRT).await.0, 204);
+    for (id, body) in &ids { e.piece(id, 0, body.as_bytes().to_vec()).await; }
+    for (id, _) in &ids { e.wait_versions(id, "done").await; }
+    let mut names: Vec<_> = std::fs::read_dir(e.lib("movies/A (2026)")).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["A (2026) - Dublado 720p.mp4", "A (2026) - Dublado.mkv", "A (2026) - Legendado 720p.mp4",
+        "A (2026) - Legendado 720p.pt-BR.srt", "A (2026) - Legendado.mkv", "A (2026) - Legendado.pt-BR.srt"]);
+    assert_eq!(e.send("a.mkv", 4, tagged("dubbed")).await.0, 409, "já está na biblioteca");
+    assert_eq!(e.send("a.mkv", 4, tagged("outra")).await.0, 422);
+}
+
+#[tokio::test]
+async fn each_tagged_file_gets_its_own_copies() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    for f in ["Dublado", "Legendado"] { e.stock(&format!("movies/Velho (1999)/Velho (1999) - {f}.mkv")); }
+    assert_eq!(e.copies("copies", json!({"item": "f6", "versions": ["720p"]})).await, (200, json!({"added": 2})));
+    for f in ["Dublado", "Legendado"] {
+        let copy = e.lib(&format!("movies/Velho (1999)/Velho (1999) - {f} 720p.mp4"));
+        for _ in 0..250 { if copy.exists() { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+        assert!(copy.exists(), "{f}");
+    }
+    // A legenda de um não vai para a cópia do outro.
+    let at = [("item", "f6"), ("file", "movies/Velho (1999)/Velho (1999) - Dublado.mkv"), ("language", "pt-BR"), ("format", "srt")];
+    assert_eq!(e.subtitle("PUT", "library/subtitles", &at, SRT).await.0, 204);
+    assert!(e.lib("movies/Velho (1999)/Velho (1999) - Dublado 720p.pt-BR.srt").exists());
+    assert!(!e.lib("movies/Velho (1999)/Velho (1999) - Legendado 720p.pt-BR.srt").exists());
 }
