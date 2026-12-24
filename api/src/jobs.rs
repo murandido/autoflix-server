@@ -173,7 +173,11 @@ impl Queue {
         if let Err(e) = result {
             // `without_url` evita expor em log o token que um link pode ter.
             let text = match e.downcast::<reqwest::Error>() {
-                Ok(e) => describe(e.without_url()),
+                Ok(e) => {
+                    let e = e.without_url();
+                    tracing::warn!(id = job.id, "erro de rede: {e:?}");
+                    describe(&e)
+                }
                 Err(e) => format!("{e:#}"),
             };
             tracing::warn!(id = job.id, "importação falhou: {text}");
@@ -259,9 +263,22 @@ impl Queue {
     }
 }
 
-fn describe(e: reqwest::Error) -> String {
-    let mut text = e.to_string();
-    let mut cause = std::error::Error::source(&e);
-    while let Some(c) = cause { text = format!("{text}: {c}"); cause = c.source(); }
-    text
+/// O erro de rede em palavras de quem colou o link; o detalhe técnico fica no log.
+fn describe(e: &reqwest::Error) -> String {
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let text = c.to_string();
+        if crate::net::REFUSALS.contains(&text.as_str()) { return text; }
+        cause = c.source();
+    }
+    if let Some(status) = e.status() {
+        return match status.as_u16() {
+            401 | 403 => "o servidor do link recusou o acesso (o link pode ter expirado)".into(),
+            404 | 410 => "o arquivo não existe mais nesse link".into(),
+            code => format!("o servidor do link respondeu com erro (HTTP {code})"),
+        };
+    }
+    if e.is_timeout() { "o servidor do link demorou demais para responder" }
+    else if e.is_connect() { "não foi possível conectar ao servidor do link" }
+    else { "a conexão com o servidor do link falhou" }.into()
 }

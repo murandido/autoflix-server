@@ -113,6 +113,16 @@ async fn refuses_bad_links() {
     let e = env(true, 0).await;
     let id = e.import("pagina.mkv", "Pagina").await;
     e.wait(&id, "failed").await;
+    let id = e.import("sumiu.mkv", "Sumiu").await;
+    assert_eq!(e.wait(&id, "failed").await["error"], "o arquivo não existe mais nesse link");
+}
+
+#[tokio::test]
+async fn network_refusals_are_explained_plainly() {
+    let e = env(false, 0).await;
+    let (_, v) = e.call("POST", "", "admin", Some(json!({"url": "http://localhost:9/a.mkv", "media": {"type": "movie", "title": "x"}}))).await;
+    let v = e.wait(v["id"].as_str().unwrap(), "failed").await;
+    assert_eq!(v["error"], "o servidor do link não existe ou não tem endereço público");
 }
 
 #[tokio::test]

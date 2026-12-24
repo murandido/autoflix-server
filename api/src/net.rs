@@ -4,6 +4,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::{sync::Arc, time::Duration};
 use url::{Host, Url};
 
+const NOT_HTTP: &str = "só links http e https são aceitos";
+const NO_HOST: &str = "link sem servidor";
+const INTERNAL: &str = "o link aponta para um endereço interno";
+const NOT_PUBLIC: &str = "o servidor do link não existe ou não tem endereço público";
+const TOO_MANY_REDIRECTS: &str = "o link redireciona vezes demais";
+/// Recusas desta camada, que chegam embrulhadas num erro de rede.
+pub const REFUSALS: [&str; 5] = [NOT_HTTP, NO_HOST, INTERNAL, NOT_PUBLIC, TOO_MANY_REDIRECTS];
+
 pub fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_public_v4(v4),
@@ -38,18 +46,18 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
 
 pub fn check_url(url: &Url, allow_private: bool) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("só links http e https são aceitos".into());
+        return Err(NOT_HTTP.into());
     }
     // Um IP escrito no link não passa pelo resolvedor de DNS, então é conferido aqui.
     let ip = match url.host() {
         Some(Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
         Some(Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
         Some(Host::Domain(_)) => None,
-        None => return Err("link sem servidor".into()),
+        None => return Err(NO_HOST.into()),
     };
     match ip {
         Some(ip) if !allow_private && !is_public(ip) => {
-            Err("o link aponta para um endereço interno".into())
+            Err(INTERNAL.into())
         }
         _ => Ok(()),
     }
@@ -63,7 +71,7 @@ impl Resolve for PublicOnly {
             let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
             let addrs: Vec<SocketAddr> = found.filter(|a| is_public(a.ip())).collect();
             if addrs.is_empty() {
-                return Err("o servidor do link não tem endereço público".into());
+                return Err(NOT_PUBLIC.into());
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
@@ -73,7 +81,7 @@ impl Resolve for PublicOnly {
 pub fn download_client(allow_private: bool) -> reqwest::Result<reqwest::Client> {
     let redirects = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() > 5 {
-            return attempt.error("redirecionamentos demais");
+            return attempt.error(TOO_MANY_REDIRECTS);
         }
         match check_url(attempt.url(), allow_private) {
             Ok(()) => attempt.follow(),
