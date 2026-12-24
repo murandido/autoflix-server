@@ -141,6 +141,7 @@ impl Queue {
             e.incoming = if whole { Some(Incoming::whole(e.job.downloaded)) } else { queue.resume_upload(&e.job.id) };
             if !whole { e.job.downloaded = e.incoming.as_ref().map_or(0, Incoming::resumed_at); }
         }
+        queue.drop_stray_subtitles(|id| jobs.get(id).is_some_and(|e| !e.job.status.finished()));
         // Sobras de envios que já acabaram.
         for f in std::fs::read_dir(&staging)?.flatten() {
             let p = f.path();
@@ -192,6 +193,7 @@ impl Queue {
                 e.job.status = Status::Cancelled;
                 e.cancel.cancel();
                 if s == Status::Uploading { let _ = std::fs::remove_file(self.upload_part(id)); }
+                self.drop_staged_subtitles(id);
                 Removal::Cancelled
             }
         };
@@ -275,6 +277,7 @@ impl Queue {
             };
             tracing::warn!(id = job.id, "importação falhou: {text}");
             self.update(&job.id, true, |j| { j.status = Status::Failed; j.error = Some(text); });
+            self.drop_staged_subtitles(&job.id);
         }
     }
 
@@ -332,7 +335,8 @@ impl Queue {
 
     pub async fn settle(&self, job: &Job, dest: &Path) -> Result<()> {
         // O arquivo já está salvo: se o aviso ao Jellyfin falhar, a importação continua valendo.
-        let warning = self.jellyfin.refresh().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}"));
+        let subtitles = self.shelve_subtitles(job, dest).await;
+        let warning = self.jellyfin.refresh().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}")).or(subtitles);
         tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
         self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.status = Status::Done; });
         Ok(())

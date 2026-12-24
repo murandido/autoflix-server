@@ -26,6 +26,15 @@ impl Title {
 impl Queue {
     /// Os originais atrás de um item: o próprio filme ou episódio, ou todos os de uma série ou temporada.
     async fn titles(&self, item: &str) -> Result<Vec<Title>> {
+        Ok(self.items_behind(item).await?.iter().filter_map(|i| self.title(i)).collect())
+    }
+
+    /// Os arquivos originais de cada título, do maior para o menor.
+    pub async fn editions(&self, item: &str) -> Result<Vec<(Media, Vec<PathBuf>)>> {
+        Ok(self.items_behind(item).await?.iter().filter_map(|i| Some((media_of(i)?, self.originals(i).into_iter().map(|(p, _)| p).collect()))).filter(|(_, f): &(_, Vec<_>)| !f.is_empty()).collect())
+    }
+
+    async fn items_behind(&self, item: &str) -> Result<Vec<Value>> {
         ensure!(!item.is_empty() && item.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "item inválido");
         let Some(item) = self.jellyfin.items(&[("ids", item)]).await?.into_iter().next() else { return Ok(vec![]) };
         // De uma série, a temporada e o episódio pedidos; sem eles, tudo.
@@ -33,14 +42,14 @@ impl Queue {
             Some("Series") => (&item["Id"], None, None),
             Some("Season") => (&item["SeriesId"], Some(&item["IndexNumber"]), None),
             Some("Episode") => (&item["SeriesId"], Some(&item["ParentIndexNumber"]), Some(&item["IndexNumber"])),
-            _ => return Ok(self.title(&item).into_iter().collect()),
+            _ => return Ok(vec![item]),
         };
         let Some(series) = series.as_str() else { return Ok(vec![]) };
         let series = self.original_series(series).await?;
         let mut found = self.jellyfin.items(&[("parentId", &series), ("recursive", "true"), ("includeItemTypes", "Episode"),
             ("isMissing", "false"), ("sortBy", "ParentIndexNumber,IndexNumber"), ("limit", &MAX_ITEMS.to_string())]).await?;
         found.retain(|e| season.is_none_or(|n| *n == e["ParentIndexNumber"]) && episode.is_none_or(|n| *n == e["IndexNumber"]));
-        Ok(found.iter().filter_map(|i| self.title(i)).collect())
+        Ok(found)
     }
 
     /// As cópias de uma série formam outra série no Jellyfin, com as mesmas pastas em outra biblioteca.
@@ -55,19 +64,18 @@ impl Queue {
     }
 
     fn title(&self, item: &Value) -> Option<Title> {
-        let text = |k: &str| item[k].as_str().map(String::from);
-        let number = |k: &str| item[k].as_u64().and_then(|n| u16::try_from(n).ok());
-        let media = match item["Type"].as_str()? {
-            "Movie" => Media::Movie { title: text("Name")?, year: number("ProductionYear") },
-            "Episode" => Media::Episode { title: text("SeriesName")?, year: None, season: number("ParentIndexNumber")?, episode: number("IndexNumber")? },
-            _ => return None,
-        };
-        // Um item pode já reunir cópias; o original é o maior que não foi feito aqui.
-        let (path, source) = item["MediaSources"].as_array()?.iter()
-            .filter_map(|s| Some((self.inside(s["Path"].as_str()?)?, s)))
-            .filter(|(p, _)| !Media::is_copy(p))
-            .max_by_key(|(_, s)| s["Size"].as_u64())?;
+        let media = media_of(item)?;
+        let (path, source) = self.originals(item).into_iter().next()?;
         Some(Title { media, size: std::fs::metadata(self.cfg.library.join(&path)).ok()?.len(), path, probe: known(source)? })
+    }
+
+    /// Um item pode já reunir cópias; aqui, só o que não foi feito por este serviço, o maior primeiro.
+    fn originals<'a>(&self, item: &'a Value) -> Vec<(PathBuf, &'a Value)> {
+        let mut all: Vec<_> = item["MediaSources"].as_array().into_iter().flatten()
+            .filter_map(|s| Some((self.inside(s["Path"].as_str()?)?, s)))
+            .filter(|(p, _)| !Media::is_copy(p)).collect();
+        all.sort_by_key(|(_, s)| std::cmp::Reverse(s["Size"].as_u64()));
+        all
     }
 
     /// O caminho do Jellyfin, relativo à biblioteca. `None` para o que está fora dela.
@@ -122,6 +130,16 @@ impl Queue {
         self.wake_conversions.notify_one();
         Ok(count)
     }
+}
+
+fn media_of(item: &Value) -> Option<Media> {
+    let text = |k: &str| item[k].as_str().map(String::from);
+    let number = |k: &str| item[k].as_u64().and_then(|n| u16::try_from(n).ok());
+    Some(match item["Type"].as_str()? {
+        "Movie" => Media::Movie { title: text("Name")?, year: number("ProductionYear") },
+        "Episode" => Media::Episode { title: text("SeriesName")?, year: None, season: number("ParentIndexNumber")?, episode: number("IndexNumber")? },
+        _ => return None,
+    })
 }
 
 /// O bastante para estimar; a conversão mede o arquivo de novo.

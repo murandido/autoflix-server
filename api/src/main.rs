@@ -6,6 +6,7 @@ mod library;
 mod loans;
 mod media;
 mod net;
+mod subtitles;
 mod uploads;
 mod versions;
 
@@ -112,6 +113,22 @@ async fn receive(State(app): State<App>, Path(loan): Path<String>, Query(at): Qu
     };
     Ok((code, Json(serde_json::json!({ "received": received }))).into_response())
 }
+#[derive(Deserialize)]
+struct Beside { item: String, file: PathBuf }
+#[derive(Deserialize)]
+struct Named { name: String }
+async fn list_subtitles(State(app): State<App>, Query(i): Query<Item>) -> Reply<Response> {
+    Ok(Json(app.queue.shelves(&i.item).await?).into_response())
+}
+async fn add_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(tags): Query<subtitles::Tags>, bytes: Bytes) -> Reply<StatusCode> {
+    app.queue.add_subtitle(&at.item, &at.file, &tags, &bytes).await.map(|()| StatusCode::NO_CONTENT)
+}
+async fn remove_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(n): Query<Named>) -> Reply<StatusCode> {
+    app.queue.remove_subtitle(&at.item, &at.file, &n.name).await.map(|()| StatusCode::NO_CONTENT)
+}
+async fn attach_subtitle(State(app): State<App>, Path(id): Path<String>, Query(tags): Query<subtitles::Tags>, bytes: Bytes) -> Reply<StatusCode> {
+    app.queue.attach_subtitle(&id, &tags, &bytes).await.map(|()| StatusCode::NO_CONTENT)
+}
 async fn start_upload(State(app): State<App>, Json(new): Json<uploads::NewUpload>) -> Reply<Response> {
     new.media.validate().map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     if !new.versions.is_empty() && app.queue.cfg.converter.is_none() { return Err(ApiError(StatusCode::BAD_REQUEST, "este servidor não faz versões menores".into())); }
@@ -188,6 +205,8 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/estimate", post(estimate))
         .route("/autoflix/library/estimate", post(estimate_copies))
         .route("/autoflix/library/copies", post(add_copies))
+        .route("/autoflix/library/subtitles", get(list_subtitles).put(add_subtitle).delete(remove_subtitle).layer(DefaultBodyLimit::max(loans::CHUNK)))
+        .route("/autoflix/imports/{id}/subtitles", put(attach_subtitle).layer(DefaultBodyLimit::max(loans::CHUNK)))
         .route("/autoflix/uploads", post(start_upload))
         .route("/autoflix/uploads/{id}", get(uploaded).put(upload).layer(DefaultBodyLimit::max(loans::CHUNK)))
         .route("/autoflix/loans", post(claim))

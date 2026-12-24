@@ -488,6 +488,9 @@ fn shelf(q: &std::collections::HashMap<String, String>) -> Vec<Value> {
         (Some("f3"), _) => vec![film("/media/movies/fora.mkv")],
         (Some("f4"), _) => vec![film("/media/../data/jobs.json")],
         (Some("f5"), _) => vec![film("/etc/passwd")],
+        // Dublado e legendado em arquivos separados.
+        (Some("f6"), _) => vec![json!({"Type": "Movie", "Name": "Velho", "ProductionYear": 1999, "MediaSources": [
+            source("/media/movies/Velho (1999)/Velho (1999) - Dublado.mkv", 5), source("/media/movies/Velho (1999)/Velho (1999) - Legendado.mkv", 6)]})],
         (Some("5e"), _) => vec![series("5e", "/media/series/Dark")],
         (Some("5c"), _) => vec![series("5c", "/media/series-720p/Dark")],
         // O segundo episódio, na série das cópias.
@@ -720,4 +723,68 @@ async fn an_upload_survives_a_server_restart() {
         assert_eq!(q.get(id).unwrap().status, jobs::Status::Done, "{:?}", q.get(id).unwrap().error);
     }
     assert_eq!(std::fs::read(dir.path().join("lib/movies/Inteiro (2026)/Inteiro (2026).mkv")).unwrap(), b"tudo");
+}
+
+const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nOlá\n";
+
+impl Env {
+    async fn subtitle(&self, method: &str, path: &str, query: &[(&str, &str)], body: impl Into<reqwest::Body>) -> (u16, Value) {
+        let r = self.http.request(method.parse().unwrap(), format!("{}/autoflix/{path}", self.api)).query(query).header("Authorization", "admin").body(body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn a_subtitle_goes_beside_the_film_and_its_copies() {
+    let e = env(true, 0).await;
+    e.stock("movies/Velho (1999)/Velho (1999).mkv");
+    e.stock("movies/Velho (1999)/Velho (1999) - 720p.mp4");
+    let file = "movies/Velho (1999)/Velho (1999).mkv";
+    let at = |extra: &[(&'static str, &'static str)]| [&[("item", "f1"), ("file", file)], extra].concat();
+    let new = at(&[("language", "pt-BR"), ("format", "srt")]);
+    assert_eq!(e.subtitle("PUT", "library/subtitles", &new, "nada disso").await.0, 400);
+    assert_eq!(e.subtitle("PUT", "library/subtitles", &new, SRT).await.0, 204);
+    for v in ["", " - 720p"] { assert_eq!(std::fs::read_to_string(e.lib(&format!("movies/Velho (1999)/Velho (1999){v}.pt-BR.srt"))).unwrap(), SRT); }
+    let list = e.subtitle("GET", "library/subtitles", &[("item", "f1")], "").await.1;
+    assert_eq!(list[0]["files"], json!([{"path": file, "edition": null, "subtitles": [{"name": "pt-BR.srt", "language": "pt-BR", "forced": false, "sdh": false}]}]));
+    // Só arquivos do próprio item, e só legendas.
+    for other in ["movies/Velho (1999)/Velho (1999) - 720p.mp4", "../data/jobs.json"] {
+        assert_eq!(e.subtitle("PUT", "library/subtitles", &[("item", "f1"), ("file", other), ("language", "pt-BR"), ("format", "srt")], SRT).await.0, 404);
+    }
+    assert_eq!(e.subtitle("DELETE", "library/subtitles", &at(&[("name", "../../x")]), "").await.0, 404);
+    assert_eq!(e.subtitle("DELETE", "library/subtitles", &at(&[("name", "pt-BR.srt")]), "").await.0, 204);
+    assert_eq!(std::fs::read_dir(e.lib("movies/Velho (1999)")).unwrap().count(), 2);
+}
+
+#[tokio::test]
+async fn each_edition_and_episode_keeps_its_own_subtitles() {
+    let e = env(true, 0).await;
+    for f in ["movies/Velho (1999)/Velho (1999) - Dublado.mkv", "movies/Velho (1999)/Velho (1999) - Legendado.mkv", "series/Dark/S01E01.mkv", "series/Dark/S01E02.mkv", "series-720p/Dark/S01E02.mp4"] { e.stock(f); }
+    let list = e.subtitle("GET", "library/subtitles", &[("item", "f6")], "").await.1;
+    assert_eq!(list[0]["files"].as_array().unwrap().iter().map(|f| f["edition"].as_str().unwrap()).collect::<Vec<_>>(), ["Legendado", "Dublado"]);
+    let list = e.subtitle("GET", "library/subtitles", &[("item", "5e")], "").await.1;
+    assert_eq!((list.as_array().unwrap().len(), &list[1]["episode"], &list[1]["files"][0]["edition"]), (2, &json!(2), &Value::Null));
+    let ep = [("item", "5e"), ("file", "series/Dark/S01E02.mkv"), ("language", "en"), ("forced", "true"), ("format", "srt")];
+    assert_eq!(e.subtitle("PUT", "library/subtitles", &ep, SRT).await.0, 204);
+    assert!(e.lib("series/Dark/S01E02.en.forced.srt").exists() && e.lib("series-720p/Dark/S01E02.en.forced.srt").exists());
+}
+
+#[tokio::test]
+async fn a_subtitle_sent_with_the_video_arrives_with_it() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let id = e.send("a.mkv", 4, film("A")).await.1["id"].as_str().unwrap().to_string();
+    let tags = [("language", "pt-BR"), ("format", "srt")];
+    let latin = encoding_rs::WINDOWS_1252.encode(SRT).0.into_owned();
+    assert_eq!(e.subtitle("PUT", &format!("imports/{id}/subtitles"), &tags, latin).await.0, 204);
+    e.piece(&id, 0, b"tudo".to_vec()).await;
+    e.wait_versions(&id, "done").await;
+    for v in ["", " - 720p"] { assert_eq!(std::fs::read_to_string(e.lib(&format!("movies/A (2026)/A (2026){v}.pt-BR.srt"))).unwrap(), SRT, "a cópia também leva"); }
+    assert_eq!(e.partials(), 0);
+    assert_eq!(e.subtitle("PUT", &format!("imports/{id}/subtitles"), &tags, SRT).await.0, 409);
+
+    let id = e.send("b.mkv", 4, film("B")).await.1["id"].as_str().unwrap().to_string();
+    e.subtitle("PUT", &format!("imports/{id}/subtitles"), &tags, SRT).await;
+    e.call("DELETE", &format!("/{id}"), "admin", None).await;
+    assert_eq!(e.partials(), 0, "cancelar leva a legenda junto");
 }

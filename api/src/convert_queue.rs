@@ -205,6 +205,7 @@ impl Queue {
     pub async fn shelve(&self, job: &Job, kind: Kind, part: &Path, size: u64) -> Result<()> {
         let dest: PathBuf = job.media.version_path(job.path.as_deref().context("sem arquivo")?, kind);
         self.place(&job.id, part, &dest).await?;
+        let subtitles = self.copy_subtitles(job.path.as_deref().context("sem arquivo")?, &dest).await;
         // O arquivo já está salvo: falhar daqui para a frente só vira aviso.
         let told = async {
             if matches!(job.media, Media::Episode { .. }) { self.jellyfin.ensure_series_library(kind).await?; }
@@ -212,6 +213,7 @@ impl Queue {
         }.await;
         self.update_version(&job.id, kind, true, |v| {
             if let Err(e) = told { v.note = Some(format!("salvo, mas o Jellyfin não foi avisado: {e:#}")); }
+            if let Err(e) = subtitles { v.note = Some(format!("as legendas não foram junto: {e:#}")); }
             v.status = VersionStatus::Done; v.progress = 1.0; v.size = Some(size);
         });
         tracing::info!(id = job.id, path = %dest.display(), "versão {} pronta", kind.label());

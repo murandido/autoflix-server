@@ -158,6 +158,7 @@ impl Queue {
             let text = format!("{e:#}");
             tracing::warn!(id = job.id, "envio não entrou: {text}");
             self.update(&job.id, true, |j| { j.status = Status::Failed; j.error = Some(text); });
+            self.drop_staged_subtitles(&job.id);
         }
         self.wake_conversions.notify_one();
     }
@@ -183,6 +184,7 @@ impl Queue {
         for id in forgotten {
             self.update(&id, true, |j| { j.status = Status::Failed; j.error = Some("o envio parou por mais de um dia".into()); });
             let _ = std::fs::remove_file(self.upload_part(&id));
+            self.drop_staged_subtitles(&id);
         }
     }
 }
