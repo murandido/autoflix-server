@@ -50,14 +50,32 @@ impl Media {
     pub fn version_path(&self, original: &Path, kind: Kind) -> PathBuf {
         match self {
             Media::Movie { .. } => {
-                let stem = original.file_stem().unwrap_or_default().to_string_lossy();
-                original.with_file_name(format!("{stem} - {}.mp4", kind.label()))
+                // O Jellyfin junta como versões os arquivos que começam com o nome da pasta.
+                let folder = original.parent().and_then(Path::file_name).unwrap_or_default().to_string_lossy();
+                original.with_file_name(format!("{folder} - {}.mp4", kind.label()))
             }
             Media::Episode { .. } => {
                 let inside = original.strip_prefix("series").unwrap_or(original);
                 Path::new(kind.series_folder()).join(inside).with_extension("mp4")
             }
         }
+    }
+}
+
+impl Media {
+    /// Se uma cópia de `original` vai aparecer junto dele, e não como outro título.
+    pub fn groups_versions(&self, original: &Path) -> bool {
+        let Media::Movie { .. } = self else { return true };
+        // Solto na raiz da biblioteca, o filme não tem pasta própria.
+        let Some(folder) = original.parent().filter(|p| p.components().count() > 1).and_then(Path::file_name) else { return false };
+        let (folder, name) = (folder.to_string_lossy(), original.file_stem().unwrap_or_default().to_string_lossy());
+        name.strip_prefix(&*folder).is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with(['-', '[']))
+    }
+
+    /// Se o arquivo é uma versão menor feita por este serviço.
+    pub fn is_copy(path: &Path) -> bool {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        Kind::ALL.iter().any(|k| path.starts_with(k.series_folder()) || name.ends_with(&format!(" - {}", k.label())))
     }
 }
 

@@ -13,6 +13,13 @@ impl Jellyfin {
         Ok(self.http.request(method, format!("{}{path}", self.base)).header("Authorization", format!("MediaBrowser Token=\"{key}\"")))
     }
 
+    /// Itens da biblioteca, com os arquivos de cada um.
+    pub async fn items(&self, query: &[(&str, &str)]) -> Result<Vec<Value>> {
+        let res = self.call(Method::GET, "/Items")?.query(query).query(&[("fields", "Path,MediaSources,MediaStreams")]).send().await?.error_for_status()?;
+        let mut all: Value = res.json().await?;
+        Ok(match all["Items"].take() { Value::Array(items) => items, _ => vec![] })
+    }
+
     pub async fn refresh(&self) -> Result<()> {
         self.call(Method::POST, "/Library/Refresh")?.send().await?.error_for_status()?;
         Ok(())

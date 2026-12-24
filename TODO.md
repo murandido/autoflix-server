@@ -22,11 +22,12 @@ Adiado em 2026-12-24: sem tela 4K/HDR para testar (a do notebook é 1080p SDR).
 Ideias combinadas em 2026-12-24, para depois da primeira versão.
 
 - Importar a versão 720p por outro link, sem converter nada na Oracle.
-- Converter no PC, com a GTX 1650, e enviar pronto ao servidor.
 - Pausar a fila quando alguém assiste ou outro projeto precisa de CPU, ou converter só de madrugada.
-- Gerar versões para títulos que já estão na biblioteca.
 - Cópia compatível para originais 720p em HEVC, que nem todo navegador toca.
 - Trocar de qualidade sozinho conforme a internet.
+- Converter no PC também com AMD, Intel e Apple, e no Windows e no Mac (hoje: NVIDIA no Linux).
+- Continuar um envio depois que o servidor reinicia, em vez de recomeçar.
+- Cancelar de uma vez as cópias de uma série inteira.
 
 ## Servidor (Oracle)
 - Limitar as tarefas pesadas do Jellyfin (trickplay, capítulos, varreduras) ou marcar horário.

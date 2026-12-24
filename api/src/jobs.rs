@@ -26,7 +26,9 @@ impl Status {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: String,
-    pub url: Url,
+    /// De onde baixar; `None` para o que já estava na biblioteca.
+    #[serde(default)]
+    pub url: Option<Url>,
     pub media: Media,
     pub status: Status,
     pub downloaded: u64,
@@ -115,16 +117,21 @@ impl Queue {
     pub fn add(&self, url: Url, media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Job> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let job = Job {
-            id: uuid::Uuid::new_v4().to_string(), url, media, status: Status::Queued,
+            id: uuid::Uuid::new_v4().to_string(), url: Some(url), media, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
             prefer_pc, source: None,
         };
-        let mut jobs = self.jobs.lock().unwrap();
-        jobs.insert(job.id.clone(), Entry::new(job.clone()));
-        if let Err(e) = self.save(&jobs) { jobs.remove(&job.id); return Err(e); }
+        self.insert(&mut self.jobs.lock().unwrap(), vec![job.clone()])?;
         self.wake.notify_one();
         Ok(job)
+    }
+
+    /// Guarda todos ou, se o disco recusar, nenhum.
+    pub fn insert(&self, jobs: &mut HashMap<String, Entry>, new: Vec<Job>) -> Result<()> {
+        let ids: Vec<String> = new.iter().map(|j| j.id.clone()).collect();
+        jobs.extend(new.into_iter().map(|j| (j.id.clone(), Entry::new(j))));
+        self.save(jobs).inspect_err(|_| for id in &ids { jobs.remove(id); })
     }
 
     pub fn list(&self) -> Vec<Job> {
@@ -237,7 +244,7 @@ impl Queue {
     /// Baixa para `part` e devolve o caminho final relativo à biblioteca.
     async fn download(&self, job: &Job, part: &Path) -> Result<PathBuf> {
         self.update(&job.id, true, |j| j.status = Status::Downloading);
-        let res = self.http.get(job.url.clone()).send().await?.error_for_status()?;
+        let res = self.http.get(job.url.clone().context("sem link")?).send().await?.error_for_status()?;
         let head = |n: &str| res.headers().get(n).and_then(|v| v.to_str().ok());
         let ext = media::pick_extension(head("content-disposition"), res.url().path(), head("content-type"))
             .ok_or_else(|| anyhow!("o link não entrega um arquivo de vídeo (tipo: {})", head("content-type").unwrap_or("desconhecido")))?;

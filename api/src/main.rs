@@ -2,6 +2,7 @@ mod convert_queue;
 mod converter;
 mod jellyfin;
 mod jobs;
+mod library;
 mod loans;
 mod media;
 mod net;
@@ -79,6 +80,15 @@ async fn require_admin(State(app): State<App>, req: Request, next: Next) -> Resu
 
 type Reply<T> = Result<T, ApiError>;
 
+#[derive(Deserialize)]
+struct Item { item: String }
+async fn estimate_copies(State(app): State<App>, Json(i): Json<Item>) -> Reply<Response> {
+    Ok(Json(app.queue.estimate_copies(&i.item).await?).into_response())
+}
+async fn add_copies(State(app): State<App>, Json(c): Json<library::Copies>) -> Reply<Response> {
+    if app.queue.cfg.converter.is_none() { return Err(ApiError(StatusCode::BAD_REQUEST, "este servidor não faz versões menores".into())); }
+    Ok(Json(serde_json::json!({ "added": app.queue.add_copies(&c).await? })).into_response())
+}
 async fn claim(State(app): State<App>, Json(c): Json<loans::Claim>) -> Reply<Response> {
     Ok(app.queue.claim(c.pc)?.map_or_else(|| StatusCode::NO_CONTENT.into_response(), |t| Json(t).into_response()))
 }
@@ -156,6 +166,8 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/imports", get(|State(app): State<App>| async move { Json::<Vec<Job>>(app.queue.list()) }).post(create))
         .route("/autoflix/imports/{id}", get(one).delete(remove))
         .route("/autoflix/estimate", post(estimate))
+        .route("/autoflix/library/estimate", post(estimate_copies))
+        .route("/autoflix/library/copies", post(add_copies))
         .route("/autoflix/loans", post(claim))
         .route("/autoflix/loans/{loan}", get(received).delete(give_back))
         .route("/autoflix/loans/{loan}/progress", post(beat))

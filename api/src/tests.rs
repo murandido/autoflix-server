@@ -43,6 +43,7 @@ async fn env_for_pc(allow_private: bool, min_free: u64, converter: Option<String
             {"Id": "a", "Policy": {"EnableVideoPlaybackTranscoding": true, "Outra": 7}}, {"Id": "b", "Policy": {"EnableVideoPlaybackTranscoding": false}}])) }))
         .route("/Users/{id}/Policy", post(|State(made): State<Made>, Path(id): Path<String>, Json(b): Json<Value>| async move {
             made.lock().unwrap().push(json!({"user": id, "policy": b})); StatusCode::NO_CONTENT }))
+        .route("/Items", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move { Json(json!({"Items": shelf(&q)})) }))
         .route("/filme.mkv", get(|| async { vec![7u8; 300_000] }))
         .route("/pagina.mkv", get(|| async { axum::response::Html("oi") }))
         .route("/lento.mkv", get(|| async {
@@ -405,7 +406,9 @@ async fn a_pc_that_vanishes_three_times_loses_its_turn() {
         assert_eq!(e.pc("PUT", &format!("{loan}/file?offset=0"), "meio").await.0, 200);
         for _ in 0..100 { if e.version(&id).await["on_pc"] == false { break; } tokio::time::sleep(Duration::from_millis(10)).await; }
         assert_eq!(e.pc("POST", &format!("{loan}/progress"), r#"{"progress":0.5}"#).await.0, 404, "a tarefa venceu");
-        assert_eq!(e.partials(), 0);
+        // Na última volta, o servidor já pode estar escrevendo o dele.
+        let left = std::fs::read_dir(e.dir.path().join("data/staging")).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("pc-")).count();
+        assert_eq!(left, 0);
     }
     e.wait_versions(&id, "done").await;
     assert_eq!(fake.seen.lock().unwrap().len(), 1, "o servidor assumiu");
@@ -466,4 +469,95 @@ async fn restarting_the_server_is_not_the_pcs_fault() {
     let q = Queue::open(e.queue.cfg.clone(), e.queue.jellyfin.clone()).unwrap();
     let v = &q.get(&id).unwrap().versions[0];
     assert_eq!((v.pc_tries, v.on_pc, v.for_pc()), (0, false, true));
+}
+
+/// A biblioteca do Jellyfin simulado: "f1" é um filme e "5e" uma série de dois episódios.
+fn shelf(q: &std::collections::HashMap<String, String>) -> Vec<Value> {
+    let source = |path: &str, size: u64| json!({"Path": path, "Size": size, "RunTimeTicks": 80_000_000, "Bitrate": 20_000_000,
+        "MediaStreams": [{"Type": "Video", "Width": 1920, "Height": 1080, "VideoRange": "SDR"}, {"Type": "Audio"}]});
+    let film = |path: &str| json!({"Type": "Movie", "Name": "Velho", "ProductionYear": 1999, "MediaSources": [source("/media/movies/Velho (1999)/Velho (1999) - 720p.mp4", 9), source(path, 5)]});
+    let episode = |n: u64| json!({"Type": "Episode", "SeriesName": "Dark", "ParentIndexNumber": 1, "IndexNumber": n, "MediaSources": [source(&format!("/media/series/Dark/S01E0{n}.mkv"), 5)]});
+    let series = |id: &str, path: &str| json!({"Type": "Series", "Id": id, "Path": path});
+    match (q.get("ids").map(String::as_str), q.get("parentId").map(String::as_str)) {
+        (Some("f1"), _) => vec![film("/media/movies/Velho (1999)/Velho (1999).mkv")],
+        (Some("f2"), _) => vec![film("/media/movies/Velho (1999)/velho.1080p.mkv")],
+        (Some("f3"), _) => vec![film("/media/movies/fora.mkv")],
+        (Some("f4"), _) => vec![film("/media/../data/jobs.json")],
+        (Some("f5"), _) => vec![film("/etc/passwd")],
+        (Some("5e"), _) => vec![series("5e", "/media/series/Dark")],
+        (Some("5c"), _) => vec![series("5c", "/media/series-720p/Dark")],
+        // O segundo episódio, na série das cópias.
+        (Some("e2"), _) => vec![json!({"Type": "Episode", "Id": "e2", "SeriesId": "5c", "ParentIndexNumber": 1, "IndexNumber": 2})],
+        (Some("52"), _) => vec![json!({"Type": "Season", "Id": "52", "SeriesId": "5e", "IndexNumber": 2})],
+        (None, Some("5e")) => vec![episode(1), episode(2)],
+        (None, None) => vec![series("5c", "/media/series-720p/Dark"), series("5e", "/media/series/Dark")],
+        _ => vec![],
+    }
+}
+
+impl Env {
+    async fn copies(&self, path: &str, body: Value) -> (u16, Value) {
+        let r = self.http.post(format!("{}/autoflix/library/{path}", self.api)).header("Authorization", "admin").json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    fn stock(&self, path: &str) {
+        let p = self.lib(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"original").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn copies_of_a_film_already_in_the_library() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    e.stock("movies/Velho (1999)/Velho (1999).mkv");
+    let (_, v) = e.copies("estimate", json!({"item": "f1"})).await;
+    assert_eq!((&v["titles"], &v["pc"], &v["versions"][0]["size"], &v["versions"][0]["duration"]), (&json!(1), &json!(true), &json!(3_160_000), &json!(8.0)));
+
+    let ask = json!({"item": "f1", "versions": ["720p"]});
+    assert_eq!(e.copies("copies", ask.clone()).await, (200, json!({"added": 1})));
+    let id = e.call("GET", "", "admin", None).await.1[0]["id"].as_str().unwrap().to_string();
+    let v = e.wait_versions(&id, "done").await;
+    assert_eq!((&v["url"], &v["status"], &v["downloaded"]), (&Value::Null, &json!("done"), &json!(8)));
+    assert!(e.lib("movies/Velho (1999)/Velho (1999) - 720p.mp4").exists());
+    // Pedir de novo não refaz, e a estimativa explica.
+    assert_eq!(e.copies("copies", ask).await, (200, json!({"added": 0})));
+    assert_eq!(e.copies("estimate", json!({"item": "f1"})).await.1["versions"][0], json!({"kind": "720p", "skipped": "já existe na biblioteca"}));
+    assert_eq!(e.call("DELETE", &format!("/{id}"), "admin", None).await.0, 204);
+    assert!(e.lib("movies/Velho (1999)/Velho (1999).mkv").exists(), "tirar da lista não apaga nada");
+}
+
+#[tokio::test]
+async fn copies_of_a_whole_series_go_in_order_and_once() {
+    let (url, fake) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    e.stock("series/Dark/S01E01.mkv");
+    e.stock("series/Dark/S01E02.mkv");
+    let slow = e.import("lento.mkv", "Lento").await;
+    e.wait(&slow, "downloading").await;
+    let ask = json!({"item": "5e", "versions": ["720p"]});
+    assert_eq!(e.copies("estimate", json!({"item": "5e"})).await.1["versions"][0]["count"], 2);
+    // O app junta a série com a das cópias, e o cartão pode apontar para qualquer uma.
+    for (item, titles) in [("5c", 2), ("e2", 1), ("52", 0)] { assert_eq!(e.copies("estimate", json!({"item": item})).await.1["titles"], titles, "{item}"); }
+    assert_eq!(e.copies("copies", ask.clone()).await.1, json!({"added": 2}));
+    assert_eq!(e.copies("copies", ask).await.1, json!({"added": 0}), "já estão na fila");
+    e.call("DELETE", &format!("/{slow}"), "admin", None).await;
+    for _ in 0..250 { if e.lib("series-720p/Dark/S01E02.mp4").exists() { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+    assert_eq!(*fake.seen.lock().unwrap(), ["S01E01 720p", "S01E02 720p"]);
+}
+
+#[tokio::test]
+async fn copies_never_leave_the_library_or_split_a_film_in_two() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    e.stock("movies/Velho (1999)/velho.1080p.mkv");
+    e.stock("movies/fora.mkv");
+    let (_, v) = e.copies("estimate", json!({"item": "f2"})).await;
+    assert!(v["versions"][0]["skipped"].as_str().unwrap().contains("nome da pasta"), "{v}");
+    for (item, titles) in [("f3", 1), ("f4", 0), ("f5", 0)] {
+        assert_eq!(e.copies("estimate", json!({"item": item})).await.1["titles"], titles, "só o que está dentro da biblioteca: {item}");
+    }
+    for item in ["f2", "f3", "f4", "f5", "aa"] { assert_eq!(e.copies("copies", json!({"item": item, "versions": ["720p"]})).await.1, json!({"added": 0})); }
+    assert_eq!(e.copies("copies", json!({"item": "x&y", "versions": []})).await.0, 500);
 }
