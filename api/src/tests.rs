@@ -300,13 +300,13 @@ async fn estimates_before_importing() {
     let ask = |e: &Env, auth: &'static str| e.http.post(format!("{}/autoflix/estimate", e.api)).header("Authorization", auth).json(&json!({"url": format!("{}/filme.mkv", e.files)})).send();
     let v: Value = ask(&e, "admin").await.unwrap().json().await.unwrap();
     // 300 kB em 8 s é leve: só o 720p faz sentido.
-    assert_eq!(v, json!({"available": true, "pc": true, "original": 300_000, "versions": [{"kind": "720p", "size": 3_160_000}, {"kind": "1080p", "skipped": "o original já é leve"}]}));
+    assert_eq!(v, json!({"available": true, "pc": true, "duration": 8.0, "original": 300_000, "versions": [{"kind": "720p", "size": 3_160_000}, {"kind": "1080p", "skipped": "o original já é leve"}]}));
     assert_eq!(e.partials(), 0);
     assert_eq!(ask(&e, "comum").await.unwrap().status(), 403);
 
     let e = env(true, 0).await;
     let v: Value = ask(&e, "admin").await.unwrap().json().await.unwrap();
-    assert_eq!(v, json!({"available": false, "pc": false, "original": null, "versions": []}));
+    assert_eq!(v, json!({"available": false, "pc": false, "duration": null, "original": null, "versions": []}));
     let (s, _) = e.call("POST", "", "admin", Some(json!({"url": "http://x/a.mkv", "media": film("A"), "versions": ["720p"]}))).await;
     assert_eq!(s, 400, "sem conversor, recusa em vez de prometer");
 }

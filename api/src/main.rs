@@ -137,7 +137,9 @@ fn router(app: App, allow_private: bool) -> Router {
         })).collect();
         Ok::<_, ApiError>(Json(serde_json::json!({
             "available": app.queue.cfg.converter.is_some(),
-            "pc": app.queue.cfg.converter.is_some(),
+            // HDR fica com o servidor; sem medir, o PC ainda pode tentar.
+            "pc": app.queue.cfg.converter.is_some() && measured.as_ref().is_none_or(|(p, _)| !p.hdr),
+            "duration": measured.as_ref().map(|(p, _)| p.duration),
             "original": measured.and_then(|m| m.1), "versions": versions,
         })))
     };
