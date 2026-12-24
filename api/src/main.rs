@@ -139,6 +139,17 @@ async fn serve(app: Router, listen: String) -> Result<()> {
     Ok(())
 }
 
+/// Repete de tempos em tempos para alcançar usuários criados depois.
+async fn keep_live_conversion_off(jellyfin: Jellyfin) {
+    loop {
+        let wait = match jellyfin.forbid_live_conversion().await {
+            Ok(n) => { if n > 0 { tracing::info!("conversão ao vivo desligada para {n} usuário(s)"); } 600 }
+            Err(e) => { tracing::warn!("não conferi a conversão ao vivo: {e:#}"); 30 }
+        };
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
@@ -163,6 +174,7 @@ async fn main() -> Result<()> {
     };
     if cfg.allow_private { tracing::warn!("ALLOW_PRIVATE_HOSTS ligado: use só em testes"); }
     let (app, queue) = build(cfg)?;
+    if var("ALLOW_LIVE_CONVERSION").as_deref() != Some("true") { tokio::spawn(keep_live_conversion_off(queue.jellyfin.clone())); }
     tokio::spawn(queue.clone().run_conversions());
     tokio::spawn(queue.run());
     serve(app, var("LISTEN").unwrap_or("0.0.0.0:8097".into())).await

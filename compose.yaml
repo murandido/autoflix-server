@@ -42,6 +42,7 @@ services:
       DATA_PATH: /data
       MIN_FREE_GB: ${MIN_FREE_GB:-30}
       CONVERTER_URL: http://converter:8098
+      ALLOW_LIVE_CONVERSION: ${ALLOW_LIVE_CONVERSION:-false}
     volumes:
       - ./api-data:/data:z
       - ${MEDIA_PATH:-./media-teste}:/media:z

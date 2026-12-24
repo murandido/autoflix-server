@@ -4,7 +4,7 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct Env { api: String, files: String, dir: tempfile::TempDir, refreshed: Arc<AtomicUsize>, http: reqwest::Client, made: Made }
+struct Env { api: String, files: String, dir: tempfile::TempDir, refreshed: Arc<AtomicUsize>, http: reqwest::Client, made: Made, queue: Arc<Queue> }
 /// O que foi criado ou mudado no Jellyfin simulado.
 type Made = Arc<std::sync::Mutex<Vec<Value>>>;
 
@@ -35,6 +35,10 @@ async fn env_with(allow_private: bool, min_free: u64, converter: Option<String>)
             all.extend(made.lock().unwrap().iter().map(|m| json!({"Locations": [m["LibraryOptions"]["PathInfos"][0]["Path"]]})));
             Json(all)
         }).post(|State(made): State<Made>, Json(b): Json<Value>| async move { made.lock().unwrap().push(b); StatusCode::NO_CONTENT }))
+        .route("/Users", get(|| async { Json(json!([
+            {"Id": "a", "Policy": {"EnableVideoPlaybackTranscoding": true, "Outra": 7}}, {"Id": "b", "Policy": {"EnableVideoPlaybackTranscoding": false}}])) }))
+        .route("/Users/{id}/Policy", post(|State(made): State<Made>, Path(id): Path<String>, Json(b): Json<Value>| async move {
+            made.lock().unwrap().push(json!({"user": id, "policy": b})); StatusCode::NO_CONTENT }))
         .route("/filme.mkv", get(|| async { vec![7u8; 300_000] }))
         .route("/pagina.mkv", get(|| async { axum::response::Html("oi") }))
         .route("/lento.mkv", get(|| async {
@@ -52,8 +56,8 @@ async fn env_with(allow_private: bool, min_free: u64, converter: Option<String>)
     };
     let (app, queue) = build(cfg).unwrap();
     tokio::spawn(queue.clone().run_conversions());
-    tokio::spawn(queue.run());
-    Env { api: serve(app).await, files, dir, refreshed, http: reqwest::Client::new(), made }
+    tokio::spawn(queue.clone().run());
+    Env { api: serve(app).await, files, dir, refreshed, http: reqwest::Client::new(), made, queue }
 }
 
 impl Env {
@@ -293,4 +297,11 @@ async fn estimates_before_importing() {
     assert_eq!(v, json!({"available": false, "original": null, "versions": []}));
     let (s, _) = e.call("POST", "", "admin", Some(json!({"url": "http://x/a.mkv", "media": film("A"), "versions": ["720p"]}))).await;
     assert_eq!(s, 400, "sem conversor, recusa em vez de prometer");
+}
+
+#[tokio::test]
+async fn live_conversion_is_taken_from_everyone_who_has_it() {
+    let e = env(true, 0).await;
+    assert_eq!(e.queue.jellyfin.forbid_live_conversion().await.unwrap(), 1);
+    assert_eq!(*e.made.lock().unwrap(), [json!({"user": "a", "policy": {"EnableVideoPlaybackTranscoding": false, "Outra": 7}})]);
 }

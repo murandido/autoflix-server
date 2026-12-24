@@ -39,4 +39,19 @@ impl Jellyfin {
         tracing::info!("biblioteca criada: {}", kind.series_library());
         Ok(())
     }
+
+    /// Tira de todos os usuários a permissão de converter vídeo durante a reprodução.
+    pub async fn forbid_live_conversion(&self) -> Result<usize> {
+        let users: Vec<Value> = self.call(Method::GET, "/Users")?.send().await?.error_for_status()?.json().await?;
+        let mut changed = 0;
+        for user in users {
+            let mut policy = user["Policy"].clone();
+            if policy["EnableVideoPlaybackTranscoding"] != true { continue; }
+            policy["EnableVideoPlaybackTranscoding"] = json!(false);
+            let id = user["Id"].as_str().context("usuário sem id")?;
+            self.call(Method::POST, &format!("/Users/{id}/Policy"))?.json(&policy).send().await?.error_for_status()?;
+            changed += 1;
+        }
+        Ok(changed)
+    }
 }
