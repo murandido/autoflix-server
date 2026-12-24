@@ -21,6 +21,14 @@ impl Media {
         Ok(())
     }
 
+    /// Como a pessoa reconhece o título.
+    pub fn label(&self) -> String {
+        match self {
+            Media::Movie { title, year } => with_year(title, *year),
+            Media::Episode { title, season, episode, .. } => format!("{} S{season:02}E{episode:02}", clean(title)),
+        }
+    }
+
     /// Caminho relativo à raiz da biblioteca.
     pub fn library_path(&self, ext: &str) -> PathBuf {
         match self {

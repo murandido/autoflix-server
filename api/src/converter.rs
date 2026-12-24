@@ -185,6 +185,9 @@ fn read_probe(v: &serde_json::Value) -> Result<Probe> {
         // Perfil 5: sem uma imagem HDR10 comum por baixo.
         dolby_vision_only: side("dv_profile") == Some(5),
         interlaced: matches!(video["field_order"].as_str(), Some("tt" | "bb" | "tb" | "bt")),
+        codec: video["codec_name"].as_str().unwrap_or_default().into(),
+        pixel_format: video["pix_fmt"].as_str().unwrap_or_default().into(),
+        video_duration: number(&video["duration"]),
     })
 }
 
@@ -199,7 +202,7 @@ mod tests {
             "format": {"duration": "60.5", "bit_rate": "8000000"},
             "streams": [
                 {"index": 0, "codec_type": "video", "width": 600, "height": 900, "disposition": {"attached_pic": 1}},
-                {"index": 1, "codec_type": "video", "width": 3840, "height": 1600, "color_transfer": "smpte2084", "avg_frame_rate": "24/1", "field_order": "progressive",
+                {"index": 1, "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le", "duration": "60.4", "width": 3840, "height": 1600, "color_transfer": "smpte2084", "avg_frame_rate": "24/1", "field_order": "progressive",
                  "side_data_list": [{"dv_profile": 8}]},
                 {"index": 2, "codec_type": "audio"}, {"index": 3, "codec_type": "audio"},
                 {"index": 4, "codec_type": "subtitle", "codec_name": "subrip"},
@@ -207,7 +210,8 @@ mod tests {
             ]
         })).unwrap();
         assert_eq!(p, Probe { duration: 60.5, fps: 24.0, width: 3840, height: 1600, bitrate: Some(8_000_000), audio_tracks: 2,
-            text_subtitles: vec![4], image_subtitles: 1, hdr: true, dolby_vision_only: false, interlaced: false });
+            text_subtitles: vec![4], image_subtitles: 1, hdr: true, dolby_vision_only: false, interlaced: false,
+            codec: "hevc".into(), pixel_format: "yuv420p10le".into(), video_duration: Some(60.4) });
         assert!(read_probe(&json!({"format": {}, "streams": []})).is_err());
     }
 

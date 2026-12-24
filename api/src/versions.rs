@@ -60,6 +60,13 @@ pub struct Probe {
     pub hdr: bool,
     pub dolby_vision_only: bool,
     pub interlaced: bool,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub pixel_format: String,
+    /// Até onde vai a imagem, quando o arquivo diz.
+    #[serde(default)]
+    pub video_duration: Option<f64>,
 }
 
 #[cfg(test)]

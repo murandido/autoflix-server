@@ -18,6 +18,10 @@ async fn serve(app: Router) -> String {
 async fn env(allow_private: bool, min_free: u64) -> Env { env_with(allow_private, min_free, None).await }
 
 async fn env_with(allow_private: bool, min_free: u64, converter: Option<String>) -> Env {
+    env_for_pc(allow_private, min_free, converter, Duration::from_secs(60), Duration::from_secs(60)).await
+}
+
+async fn env_for_pc(allow_private: bool, min_free: u64, converter: Option<String>, loan_ttl: Duration, pc_wait: Duration) -> Env {
     let made = Made::default();
     let refreshed = Arc::new(AtomicUsize::new(0));
     let r = refreshed.clone();
@@ -53,9 +57,11 @@ async fn env_with(allow_private: bool, min_free: u64, converter: Option<String>)
         jellyfin: files.clone(), jellyfin_key: Some("k".into()), library: dir.path().join("lib"),
         data: dir.path().join("data"), min_free, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
+        loan_ttl, pc_wait,
     };
     let (app, queue) = build(cfg).unwrap();
     tokio::spawn(queue.clone().run_conversions());
+    tokio::spawn(queue.clone().watch_loans());
     tokio::spawn(queue.clone().run());
     Env { api: serve(app).await, files, dir, refreshed, http: reqwest::Client::new(), made, queue }
 }
@@ -152,10 +158,10 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into() };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
-    let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None }, &[]).unwrap();
+    let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None }, &[], false).unwrap();
     std::fs::write(dir.path().join("staging/velho.part"), "x").unwrap();
     drop(q);
     let q = Queue::open(cfg, c).unwrap();
@@ -171,7 +177,13 @@ async fn fake_converter(mode: &'static str) -> (String, Fake) {
     use converter::{ConvertRequest, Event};
     let fake = Fake { mode, seen: Default::default() };
     let app = Router::new()
-        .route("/probe", post(|State(f): State<Fake>| async move {
+        .route("/probe", post(|State(f): State<Fake>, Json(r): Json<converter::ProbeRequest>| async move {
+            // O que um PC mandou: só serve se o conteúdo for o esperado.
+            if r.input.file_name().unwrap().to_string_lossy().starts_with("pc-") {
+                let good = std::fs::read(&r.input).unwrap() == b"feito no pc";
+                return Json(versions::Probe { duration: 8.0, video_duration: Some(8.0), width: 1280, height: 720, audio_tracks: 1, pixel_format: "yuv420p".into(),
+                    codec: if good { "h264" } else { "hevc" }.into(), ..Default::default() }).into_response();
+            }
             if f.mode == "ilegivel" { return StatusCode::UNPROCESSABLE_ENTITY.into_response(); }
             Json(versions::Probe { duration: 8.0, width: 1920, height: 1080, bitrate: Some(20_000_000), audio_tracks: 1, image_subtitles: 1, ..Default::default() }).into_response()
         }))
@@ -288,13 +300,13 @@ async fn estimates_before_importing() {
     let ask = |e: &Env, auth: &'static str| e.http.post(format!("{}/autoflix/estimate", e.api)).header("Authorization", auth).json(&json!({"url": format!("{}/filme.mkv", e.files)})).send();
     let v: Value = ask(&e, "admin").await.unwrap().json().await.unwrap();
     // 300 kB em 8 s é leve: só o 720p faz sentido.
-    assert_eq!(v, json!({"available": true, "original": 300_000, "versions": [{"kind": "720p", "size": 3_160_000}, {"kind": "1080p", "skipped": "o original já é leve"}]}));
+    assert_eq!(v, json!({"available": true, "pc": true, "original": 300_000, "versions": [{"kind": "720p", "size": 3_160_000}, {"kind": "1080p", "skipped": "o original já é leve"}]}));
     assert_eq!(e.partials(), 0);
     assert_eq!(ask(&e, "comum").await.unwrap().status(), 403);
 
     let e = env(true, 0).await;
     let v: Value = ask(&e, "admin").await.unwrap().json().await.unwrap();
-    assert_eq!(v, json!({"available": false, "original": null, "versions": []}));
+    assert_eq!(v, json!({"available": false, "pc": false, "original": null, "versions": []}));
     let (s, _) = e.call("POST", "", "admin", Some(json!({"url": "http://x/a.mkv", "media": film("A"), "versions": ["720p"]}))).await;
     assert_eq!(s, 400, "sem conversor, recusa em vez de prometer");
 }
@@ -304,4 +316,154 @@ async fn live_conversion_is_taken_from_everyone_who_has_it() {
     let e = env(true, 0).await;
     assert_eq!(e.queue.jellyfin.forbid_live_conversion().await.unwrap(), 1);
     assert_eq!(*e.made.lock().unwrap(), [json!({"user": "a", "policy": {"EnableVideoPlaybackTranscoding": false, "Outra": 7}})]);
+}
+
+const LONG: Duration = Duration::from_secs(60);
+
+impl Env {
+    async fn for_pc(&self, title: &str) -> String {
+        let (s, v) = self.call("POST", "", "admin", Some(json!({"url": format!("{}/filme.mkv", self.files), "media": film(title), "versions": ["720p"], "prefer_pc": true}))).await;
+        assert_eq!(s, 201, "{v}");
+        v["id"].as_str().unwrap().into()
+    }
+    /// Fala com `/autoflix/loans` como o app num PC.
+    async fn pc(&self, method: &str, path: &str, body: impl Into<reqwest::Body>) -> (u16, Value) {
+        let r = self.http.request(method.parse().unwrap(), format!("{}/autoflix/loans{path}", self.api))
+            .header("Authorization", "admin").header("Content-Type", "application/json").body(body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn claim(&self) -> Value {
+        for _ in 0..250 {
+            let (s, v) = self.pc("POST", "", r#"{"pc":"meu"}"#).await;
+            if s == 200 { return v; }
+            assert_eq!(s, 204);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("nenhuma tarefa para o PC");
+    }
+    async fn version(&self, id: &str) -> Value { self.call("GET", &format!("/{id}"), "admin", None).await.1["versions"][0].clone() }
+}
+
+#[tokio::test]
+async fn a_pc_converts_and_sends_the_file_back_in_pieces() {
+    let (url, fake) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let id = e.for_pc("A").await;
+    let t = e.claim().await;
+    assert_eq!((&t["job"], &t["kind"], &t["title"], &t["width"], &t["source"]["duration"]), (&json!(id), &json!("720p"), &json!("A (2026)"), &json!(1280), &json!(8.0)));
+    let loan = format!("/{}", t["loan"].as_str().unwrap());
+    let raw = format!("{}/autoflix/loans{loan}", e.api);
+
+    // O ffmpeg lê sem login, aos saltos, e só este arquivo.
+    let r = e.http.get(format!("{raw}/original")).header("Range", "bytes=10-19").send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.bytes().await.unwrap().as_ref()), (206, &[7u8; 10][..]));
+    assert_eq!(e.http.get(format!("{}/autoflix/loans/outro/original", e.api)).send().await.unwrap().status(), 404);
+    assert_eq!(e.http.put(format!("{raw}/file?offset=0")).body("x").send().await.unwrap().status(), 401, "enviar exige login");
+
+    assert_eq!(e.pc("POST", &format!("{loan}/progress"), r#"{"progress":0.25}"#).await.0, 204);
+    let v = e.version(&id).await;
+    assert_eq!((&v["status"], &v["on_pc"], &v["progress"]), (&json!("converting"), &json!(true), &json!(0.25)));
+
+    let piece = |offset: usize, text: &'static str| e.pc("PUT", Box::leak(format!("{loan}/file?offset={offset}").into_boxed_str()), text);
+    assert_eq!(piece(0, "feito").await, (200, json!({"received": 5})));
+    // A resposta se perdeu e o PC repete: o servidor diz de onde continuar.
+    assert_eq!(piece(0, "feito").await, (409, json!({"received": 5})));
+    assert_eq!(e.pc("GET", &loan, "").await, (200, json!({"received": 5})));
+    assert_eq!(e.pc("POST", &format!("{loan}/finish"), r#"{"size":11}"#).await.0, 409, "faltam pedaços");
+    assert_eq!(piece(5, " no pc").await.0, 200);
+    assert_eq!(e.pc("POST", &format!("{loan}/finish"), r#"{"size":11}"#).await.0, 204);
+
+    let v = e.version(&id).await;
+    assert_eq!((&v["status"], &v["size"]), (&json!("done"), &json!(11)));
+    assert_eq!(std::fs::read(e.lib("movies/A (2026)/A (2026) - 720p.mp4")).unwrap(), b"feito no pc");
+    assert_eq!(e.partials(), 0);
+    assert_eq!(e.http.get(format!("{raw}/original")).send().await.unwrap().status(), 404, "o acesso acaba com a tarefa");
+    assert!(fake.seen.lock().unwrap().is_empty(), "o servidor não converteu nada");
+}
+
+#[tokio::test]
+async fn the_server_takes_over_when_no_pc_shows_up() {
+    let (url, fake) = fake_converter("ok").await;
+    let e = env_for_pc(true, 0, Some(url), Duration::from_millis(80), Duration::from_millis(600)).await;
+    let id = e.for_pc("A").await;
+    e.wait(&id, "done").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fake.seen.lock().unwrap().is_empty(), "ainda esperava o PC");
+    e.wait_versions(&id, "done").await;
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
+    assert_eq!(e.version(&id).await["on_pc"], false);
+}
+
+#[tokio::test]
+async fn a_pc_that_vanishes_three_times_loses_its_turn() {
+    let (url, fake) = fake_converter("ok").await;
+    let e = env_for_pc(true, 0, Some(url), Duration::from_millis(80), LONG).await;
+    let id = e.for_pc("A").await;
+    for _ in 0..3 {
+        let t = e.claim().await;
+        let loan = format!("/{}", t["loan"].as_str().unwrap());
+        assert_eq!(e.pc("PUT", &format!("{loan}/file?offset=0"), "meio").await.0, 200);
+        for _ in 0..100 { if e.version(&id).await["on_pc"] == false { break; } tokio::time::sleep(Duration::from_millis(10)).await; }
+        assert_eq!(e.pc("POST", &format!("{loan}/progress"), r#"{"progress":0.5}"#).await.0, 404, "a tarefa venceu");
+        assert_eq!(e.partials(), 0);
+    }
+    e.wait_versions(&id, "done").await;
+    assert_eq!(fake.seen.lock().unwrap().len(), 1, "o servidor assumiu");
+}
+
+#[tokio::test]
+async fn closing_the_app_keeps_the_place_and_a_bad_file_never_gets_in() {
+    let (url, fake) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let id = e.for_pc("A").await;
+    // Fechar o app não conta como falha, por mais que se repita.
+    for _ in 0..5 {
+        let t = e.claim().await;
+        assert_eq!(e.pc("DELETE", &format!("/{}", t["loan"].as_str().unwrap()), "").await.0, 204);
+    }
+    assert!(fake.seen.lock().unwrap().is_empty());
+    let loan = format!("/{}", e.claim().await["loan"].as_str().unwrap());
+    assert_eq!(e.pc("PUT", &format!("{loan}/file?offset=0"), "outra coisa").await.0, 200);
+    assert_eq!(e.pc("POST", &format!("{loan}/finish"), r#"{"size":11}"#).await.0, 422);
+    // O servidor faz no lugar.
+    let v = e.wait_versions(&id, "done").await;
+    assert_eq!(v["versions"][0]["size"], 4);
+    assert_eq!(e.partials(), 0);
+}
+
+#[tokio::test]
+async fn cancelling_reaches_the_pc() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let id = e.for_pc("A").await;
+    let loan = format!("/{}", e.claim().await["loan"].as_str().unwrap());
+    e.pc("PUT", &format!("{loan}/file?offset=0"), "meio").await;
+    assert_eq!(e.call("DELETE", &format!("/{id}"), "admin", None).await.0, 204);
+    assert_eq!(e.pc("POST", &format!("{loan}/progress"), r#"{"progress":0.5}"#).await.0, 404);
+    assert_eq!(e.version(&id).await["status"], "cancelled");
+    assert_eq!(e.partials(), 0);
+}
+
+#[tokio::test]
+async fn a_pc_cannot_send_more_than_the_version_could_take() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    e.for_pc("A").await;
+    let t = e.claim().await;
+    let (loan, max) = (format!("/{}/file", t["loan"].as_str().unwrap()), t["max_size"].as_u64().unwrap() as usize);
+    let chunk = t["chunk"].as_u64().unwrap() as usize;
+    assert_eq!(e.pc("PUT", &format!("{loan}?offset=0"), vec![0u8; chunk]).await.0, 200, "um pedaço cheio passa");
+    assert_eq!(e.pc("PUT", &format!("{loan}?offset={chunk}"), vec![0u8; max - chunk + 1]).await.0, 413);
+}
+
+#[tokio::test]
+async fn restarting_the_server_is_not_the_pcs_fault() {
+    let (url, _) = fake_converter("ok").await;
+    let e = env_with(true, 0, Some(url)).await;
+    let id = e.for_pc("A").await;
+    e.claim().await;
+    assert_eq!(e.version(&id).await["pc_tries"], 1);
+    let q = Queue::open(e.queue.cfg.clone(), e.queue.jellyfin.clone()).unwrap();
+    let v = &q.get(&id).unwrap().versions[0];
+    assert_eq!((v.pc_tries, v.on_pc, v.for_pc()), (0, false, true));
 }

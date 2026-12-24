@@ -29,15 +29,27 @@ pub struct Version {
     pub note: Option<String>,
     #[serde(default)]
     crashes: u8,
+    /// Está sendo feita num PC, e não aqui.
+    #[serde(default)]
+    pub on_pc: bool,
+    /// Quantas vezes um PC pegou esta versão sem terminar.
+    #[serde(default)]
+    pub pc_tries: u8,
+    /// Um PC não dá conta desta: fica para o servidor.
+    #[serde(default)]
+    pub server_only: bool,
 }
 
 impl Version {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, status: VersionStatus::Pending, progress: 0.0, estimate: None, size: None, note: None, crashes: 0 }
+        Self { kind, status: VersionStatus::Pending, progress: 0.0, estimate: None, size: None, note: None, crashes: 0, on_pc: false, pc_tries: 0, server_only: false }
     }
     pub fn restart(&mut self) {
-        if !self.status.finished() { self.status = VersionStatus::Pending; self.progress = 0.0; }
+        if !self.status.finished() { self.status = VersionStatus::Pending; self.progress = 0.0; self.on_pc = false; }
     }
+    /// Espera por um PC.
+    pub fn for_pc(&self) -> bool { !self.server_only && matches!(self.status, VersionStatus::Pending | VersionStatus::WaitingSpace) }
+    pub fn fail(&mut self, note: impl Into<String>) { self.end(VersionStatus::Failed, note); }
     pub fn cancel(&mut self) { if !self.status.finished() { self.status = VersionStatus::Cancelled; } }
     fn end(&mut self, status: VersionStatus, note: impl Into<String>) { self.status = status; self.note = Some(note.into()); }
 }
@@ -80,12 +92,16 @@ impl Queue {
             return Some(Step::Plan(e.job.clone()));
         }
         if jobs.values().any(|e| e.job.status.busy()) { return None; }
-        let e = ready.first()?;
-        let kind = e.job.versions.iter().find(|v| !v.status.finished())?.kind;
-        Some(Step::Convert(e.job.clone(), kind, e.cancel.clone()))
+        // As prometidas a um PC esperam por ele, mas não para sempre.
+        let seen = *self.pc_seen.lock().unwrap();
+        ready.into_iter().find_map(|e| {
+            let gave_up = seen.map_or(e.waiting_since, |s| s.max(e.waiting_since)).elapsed() > self.cfg.pc_wait;
+            let v = e.job.versions.iter().find(|v| !v.status.finished() && !v.on_pc && (!e.job.prefer_pc || v.server_only || gave_up))?;
+            Some(Step::Convert(e.job.clone(), v.kind, e.cancel.clone()))
+        })
     }
 
-    fn update_version(&self, id: &str, kind: Kind, persist: bool, f: impl FnOnce(&mut Version)) -> bool {
+    pub fn update_version(&self, id: &str, kind: Kind, persist: bool, f: impl FnOnce(&mut Version)) -> bool {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(v) = jobs.get_mut(id).and_then(|e| e.job.versions.iter_mut().find(|v| v.kind == kind && !v.status.finished())) else { return false };
         f(v);
@@ -104,6 +120,7 @@ impl Queue {
     async fn plan(&self, base: &str, job: &Job) -> Result<()> {
         let path = job.path.as_deref().context("sem arquivo")?;
         let src = self.probe(base, &self.cfg.library.join(path)).await?;
+        if let Some(e) = self.jobs.lock().unwrap().get_mut(&job.id) { e.job.source = src.clone(); e.waiting_since = std::time::Instant::now(); }
         for kind in job.versions.iter().map(|v| v.kind) {
             self.update_version(&job.id, kind, true, |v| {
                 let Some(src) = &src else { return v.end(VersionStatus::Failed, "não foi possível ler o vídeo original") };
@@ -112,6 +129,8 @@ impl Queue {
                     None if self.cfg.library.join(job.media.version_path(path, kind)).exists() => v.end(VersionStatus::Skipped, "já existe na biblioteca"),
                     None => {
                         v.estimate = Some(kind.estimate(src));
+                        // O ajuste de cores do HDR usa um filtro que só o conversor daqui tem.
+                        v.server_only |= src.hdr;
                         if src.image_subtitles > 0 { v.note = Some("legendas em imagem ficam só no original".into()); }
                     }
                 }
@@ -180,7 +199,7 @@ impl Queue {
         Err(Unavailable.into())
     }
 
-    async fn shelve(&self, job: &Job, kind: Kind, part: &Path, size: u64) -> Result<()> {
+    pub async fn shelve(&self, job: &Job, kind: Kind, part: &Path, size: u64) -> Result<()> {
         let dest: PathBuf = job.media.version_path(job.path.as_deref().context("sem arquivo")?, kind);
         self.place(&job.id, part, &dest).await?;
         // O arquivo já está salvo: falhar daqui para a frente só vira aviso.

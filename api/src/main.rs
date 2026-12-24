@@ -2,12 +2,13 @@ mod convert_queue;
 mod converter;
 mod jellyfin;
 mod jobs;
+mod loans;
 mod media;
 mod net;
 mod versions;
 
 use anyhow::{Context, Result};
-use axum::{Json, Router, extract::{Path, Request, State}, http::{StatusCode, header::AUTHORIZATION}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post}};
+use axum::{Json, Router, body::{Body, Bytes}, extract::{DefaultBodyLimit, Path, Query, Request, State}, http::{StatusCode, header::AUTHORIZATION}, middleware::{self, Next}, response::{IntoResponse, Response}, routing::{get, post, put}};
 use jellyfin::Jellyfin;
 use jobs::{Job, Queue, Removal};
 use media::Media;
@@ -30,6 +31,10 @@ pub struct Config {
     pub retry: Duration,
     /// A pasta `library`, no caminho que o Jellyfin enxerga.
     pub jellyfin_library: String,
+    /// Sem sinal de um PC por este tempo, a tarefa dele volta para a fila.
+    pub loan_ttl: Duration,
+    /// Quanto as versões esperam por um PC antes de o servidor assumir.
+    pub pc_wait: Duration,
 }
 
 #[derive(Clone)]
@@ -47,7 +52,7 @@ impl From<anyhow::Error> for ApiError {
 }
 
 #[derive(Deserialize)]
-struct NewImport { url: String, media: Media, #[serde(default)] versions: Vec<Kind> }
+struct NewImport { url: String, media: Media, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool }
 #[derive(Deserialize)]
 struct Link { url: String }
 
@@ -72,6 +77,38 @@ async fn require_admin(State(app): State<App>, req: Request, next: Next) -> Resu
     Ok(next.run(req).await)
 }
 
+type Reply<T> = Result<T, ApiError>;
+
+async fn claim(State(app): State<App>, Json(c): Json<loans::Claim>) -> Reply<Response> {
+    Ok(app.queue.claim(c.pc)?.map_or_else(|| StatusCode::NO_CONTENT.into_response(), |t| Json(t).into_response()))
+}
+async fn received(State(app): State<App>, Path(loan): Path<String>) -> Reply<Response> {
+    Ok(Json(serde_json::json!({ "received": app.queue.received(&loan).await? })).into_response())
+}
+async fn beat(State(app): State<App>, Path(loan): Path<String>, Json(b): Json<loans::Beat>) -> Reply<StatusCode> {
+    app.queue.beat(&loan, b.progress).map(|()| StatusCode::NO_CONTENT)
+}
+#[derive(Deserialize)]
+struct Offset { offset: u64 }
+async fn receive(State(app): State<App>, Path(loan): Path<String>, Query(at): Query<Offset>, bytes: Bytes) -> Reply<Response> {
+    let (code, received) = match app.queue.receive(&loan, at.offset, &bytes).await? {
+        Ok(n) => (StatusCode::OK, n),
+        Err(n) => (StatusCode::CONFLICT, n),
+    };
+    Ok((code, Json(serde_json::json!({ "received": received }))).into_response())
+}
+async fn finish(State(app): State<App>, Path(loan): Path<String>, Json(f): Json<loans::Finish>) -> Reply<StatusCode> {
+    app.queue.finish_loan(&loan, f.size).await.map(|()| StatusCode::NO_CONTENT)
+}
+async fn give_back(State(app): State<App>, Path(loan): Path<String>, Query(r): Query<loans::Return>) -> StatusCode {
+    if app.queue.give_back(&loan, r.failed, r.failed) { StatusCode::NO_CONTENT } else { StatusCode::NOT_FOUND }
+}
+async fn original(State(app): State<App>, Path(loan): Path<String>, req: Request) -> Reply<Response> {
+    let file = app.queue.loan_original(&loan)?;
+    let served = tower_http::services::ServeFile::new(file).try_call(req).await.map_err(anyhow::Error::from)?;
+    Ok(served.map(Body::new))
+}
+
 fn router(app: App, allow_private: bool) -> Router {
     let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
     let link = move |text: &str| {
@@ -88,7 +125,7 @@ fn router(app: App, allow_private: bool) -> Router {
         if !new.versions.is_empty() && app.queue.cfg.converter.is_none() {
             return Err(bad("este servidor não faz versões menores".into()));
         }
-        Ok::<_, ApiError>((StatusCode::CREATED, Json(app.queue.add(url, new.media, &new.versions)?)))
+        Ok::<_, ApiError>((StatusCode::CREATED, Json(app.queue.add(url, new.media, &new.versions, new.prefer_pc)?)))
     };
     // Quanto as versões menores ocupariam, antes de importar. Sem resposta para um link não é erro.
     let estimate = move |State(app): State<App>, Json(new): Json<Link>| async move {
@@ -100,6 +137,7 @@ fn router(app: App, allow_private: bool) -> Router {
         })).collect();
         Ok::<_, ApiError>(Json(serde_json::json!({
             "available": app.queue.cfg.converter.is_some(),
+            "pc": app.queue.cfg.converter.is_some(),
             "original": measured.and_then(|m| m.1), "versions": versions,
         })))
     };
@@ -116,7 +154,14 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/imports", get(|State(app): State<App>| async move { Json::<Vec<Job>>(app.queue.list()) }).post(create))
         .route("/autoflix/imports/{id}", get(one).delete(remove))
         .route("/autoflix/estimate", post(estimate))
+        .route("/autoflix/loans", post(claim))
+        .route("/autoflix/loans/{loan}", get(received).delete(give_back))
+        .route("/autoflix/loans/{loan}/progress", post(beat))
+        .route("/autoflix/loans/{loan}/file", put(receive).layer(DefaultBodyLimit::max(loans::CHUNK)))
+        .route("/autoflix/loans/{loan}/finish", post(finish))
         .route_layer(middleware::from_fn_with_state(app.clone(), require_admin))
+        // Quem lê é o ffmpeg do PC: o próprio código da tarefa, aleatório e passageiro, dá o acesso.
+        .route("/autoflix/loans/{loan}/original", get(original))
         .route("/autoflix/health", get(|| async { "ok" }))
         .with_state(app)
 }
@@ -169,6 +214,8 @@ async fn main() -> Result<()> {
         library, data,
         converter: var("CONVERTER_URL").map(|u| u.trim_end_matches('/').into()),
         retry: Duration::from_secs(30),
+        loan_ttl: Duration::from_secs(120),
+        pc_wait: Duration::from_secs(30 * 60),
         min_free: var("MIN_FREE_GB").map_or(Ok(30), |v| v.parse::<u64>()).context("MIN_FREE_GB inválido")? << 30,
         allow_private: var("ALLOW_PRIVATE_HOSTS").as_deref() == Some("true"),
     };
@@ -176,6 +223,7 @@ async fn main() -> Result<()> {
     let (app, queue) = build(cfg)?;
     if var("ALLOW_LIVE_CONVERSION").as_deref() != Some("true") { tokio::spawn(keep_live_conversion_off(queue.jellyfin.clone())); }
     tokio::spawn(queue.clone().run_conversions());
+    tokio::spawn(queue.clone().watch_loans());
     tokio::spawn(queue.run());
     serve(app, var("LISTEN").unwrap_or("0.0.0.0:8097".into())).await
 }

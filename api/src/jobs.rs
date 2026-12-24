@@ -1,9 +1,9 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{Config, convert_queue::Version, jellyfin::Jellyfin, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{Config, convert_queue::Version, jellyfin::Jellyfin, loans::Loan, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tokio::{io::AsyncWriteExt, sync::Notify};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -37,9 +37,23 @@ pub struct Job {
     /// As versões menores pedidas, na ordem em que serão feitas.
     #[serde(default)]
     pub versions: Vec<Version>,
+    /// Deixa as versões para um PC com o app aberto; o servidor assume se nenhum aparecer.
+    #[serde(default)]
+    pub prefer_pc: bool,
+    /// O original, medido depois de chegar.
+    #[serde(default)]
+    pub source: Option<Probe>,
 }
 
-pub struct Entry { pub job: Job, pub cancel: CancellationToken }
+pub struct Entry {
+    pub job: Job,
+    pub cancel: CancellationToken,
+    /// Desde quando as versões esperam por um PC.
+    pub waiting_since: Instant,
+}
+impl Entry {
+    fn new(job: Job) -> Self { Self { job, cancel: CancellationToken::new(), waiting_since: Instant::now() } }
+}
 
 pub enum Removal { Cancelled, Removed, Busy, NotFound }
 
@@ -61,6 +75,9 @@ pub struct Queue {
     pub jellyfin: Jellyfin,
     /// Medir um link baixa um pedaço dele; poucos de cada vez.
     peeks: tokio::sync::Semaphore,
+    pub loans: Mutex<HashMap<String, Loan>>,
+    /// O último sinal de qualquer PC.
+    pub pc_seen: Mutex<Option<Instant>>,
 }
 
 impl Queue {
@@ -79,26 +96,32 @@ impl Queue {
         };
         let jobs = saved.into_iter().map(|mut job| {
             if !job.status.finished() { job.status = Status::Queued; job.downloaded = 0; }
-            job.versions.iter_mut().for_each(Version::restart);
-            (job.id.clone(), Entry { job, cancel: CancellationToken::new() })
+            for v in &mut job.versions {
+                // Quem parou foi o servidor, então não conta como desistência do PC.
+                if v.on_pc && !v.status.finished() { v.pc_tries = v.pc_tries.saturating_sub(1); }
+                v.restart();
+            }
+            (job.id.clone(), Entry::new(job))
         }).collect();
         let http = crate::net::download_client(cfg.allow_private)?;
         let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         Ok(Arc::new(Self {
             cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
+            loans: Default::default(), pc_seen: Default::default(),
         }))
     }
 
-    pub fn add(&self, url: Url, media: Media, versions: &[Kind]) -> Result<Job> {
+    pub fn add(&self, url: Url, media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Job> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let job = Job {
             id: uuid::Uuid::new_v4().to_string(), url, media, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
+            prefer_pc, source: None,
         };
         let mut jobs = self.jobs.lock().unwrap();
-        jobs.insert(job.id.clone(), Entry { job: job.clone(), cancel: CancellationToken::new() });
+        jobs.insert(job.id.clone(), Entry::new(job.clone()));
         if let Err(e) = self.save(&jobs) { jobs.remove(&job.id); return Err(e); }
         self.wake.notify_one();
         Ok(job)
