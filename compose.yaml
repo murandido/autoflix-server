@@ -31,7 +31,9 @@ services:
     restart: unless-stopped
 
   api:
-    build: ./api
+    build:
+      context: ./api
+      target: api
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       JELLYFIN_URL: http://jellyfin:8096
@@ -39,14 +41,47 @@ services:
       LIBRARY_PATH: /media
       DATA_PATH: /data
       MIN_FREE_GB: ${MIN_FREE_GB:-30}
+      CONVERTER_URL: http://converter:8098
     volumes:
       - ./api-data:/data:z
       - ${MEDIA_PATH:-./media-teste}:/media:z
+    networks: [default, conversion]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     depends_on: [jellyfin]
     restart: unless-stopped
+
+  # Faz as versões menores sem tomar a máquina: teto fixo de processador e memória, e a vez
+  # sempre cedida a quem estiver usando. Sem internet e sem poder escrever na biblioteca.
+  converter:
+    build:
+      context: ./api
+      target: converter
+      args:
+        JELLYFIN_VERSION: ${JELLYFIN_VERSION:-12.4}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      LIBRARY_PATH: /media
+      DATA_PATH: /data
+      X264_PRESET: ${X264_PRESET:-faster}
+    volumes:
+      - ./api-data/staging:/data/staging:z
+      - ${MEDIA_PATH:-./media-teste}:/media:ro,z
+    networks: [conversion]
+    cpus: ${CONVERTER_CPUS:-1.0}
+    cpu_shares: 128
+    mem_limit: ${CONVERTER_MEMORY:-2g}
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+networks:
+  conversion:
+    internal: true
 
 volumes:
   caddy-data:

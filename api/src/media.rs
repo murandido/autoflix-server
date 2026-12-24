@@ -1,6 +1,7 @@
 //! O que está sendo importado e onde fica na biblioteca, no padrão de nomes do Jellyfin.
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use crate::versions::Kind;
+use std::path::{Path, PathBuf};
 
 const VIDEO_EXTENSIONS: [&str; 8] = ["mkv", "mp4", "m4v", "webm", "avi", "mov", "ts", "m2ts"];
 
@@ -31,6 +32,23 @@ impl Media {
                 .join(with_year(title, *year))
                 .join(format!("Season {season:02}"))
                 .join(format!("{} S{season:02}E{episode:02}.{ext}", clean(title))),
+        }
+    }
+}
+
+impl Media {
+    /// Onde fica uma versão menor do que está em `original`. A de filme fica ao lado, com o nome
+    /// que o Jellyfin entende como versão; a de episódio, na biblioteca daquela qualidade.
+    pub fn version_path(&self, original: &Path, kind: Kind) -> PathBuf {
+        match self {
+            Media::Movie { .. } => {
+                let stem = original.file_stem().unwrap_or_default().to_string_lossy();
+                original.with_file_name(format!("{stem} - {}.mp4", kind.label()))
+            }
+            Media::Episode { .. } => {
+                let inside = original.strip_prefix("series").unwrap_or(original);
+                Path::new(kind.series_folder()).join(inside).with_extension("mp4")
+            }
         }
     }
 }
@@ -86,6 +104,15 @@ mod tests {
         assert_eq!(m.library_path("mkv").to_str().unwrap(), "movies/Missão Impossível (1996)/Missão Impossível (1996).mkv");
         let e = Media::Episode { title: "Dark".into(), year: None, season: 1, episode: 2 };
         assert_eq!(e.library_path("mp4").to_str().unwrap(), "series/Dark/Season 01/Dark S01E02.mp4");
+    }
+
+    #[test]
+    fn versions_sit_where_jellyfin_finds_them() {
+        let m = Media::Movie { title: "Dr. No".into(), year: None };
+        let v = |m: &Media, k| m.version_path(&m.library_path("mkv"), k).to_str().unwrap().to_string();
+        assert_eq!(v(&m, Kind::P1080), "movies/Dr. No/Dr. No - 1080p leve.mp4");
+        let e = Media::Episode { title: "Dark".into(), year: Some(2017), season: 1, episode: 2 };
+        assert_eq!(v(&e, Kind::P720), "series-720p/Dark (2017)/Season 01/Dark S01E02.mp4");
     }
 
     #[test]

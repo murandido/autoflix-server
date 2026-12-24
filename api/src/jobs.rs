@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{Config, media::{self, Media}};
+use crate::{Config, convert_queue::Version, jellyfin::Jellyfin, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 const SPACE_CHECK_EVERY: u64 = 64 << 20;
+const PEEK: usize = 4 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -18,6 +19,8 @@ impl Status {
     fn finished(self) -> bool {
         matches!(self, Status::Done | Status::Failed | Status::Cancelled)
     }
+    /// Ocupa a máquina ou vai ocupar já. Esperar espaço não conta: as conversões podem seguir.
+    pub fn busy(self) -> bool { matches!(self, Status::Queued | Status::Downloading | Status::Processing) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,30 +34,37 @@ pub struct Job {
     pub error: Option<String>,
     pub path: Option<PathBuf>,
     pub created_at: u64,
+    /// As versões menores pedidas, na ordem em que serão feitas.
+    #[serde(default)]
+    pub versions: Vec<Version>,
 }
 
-struct Entry { job: Job, cancel: CancellationToken }
+pub struct Entry { pub job: Job, pub cancel: CancellationToken }
 
 pub enum Removal { Cancelled, Removed, Busy, NotFound }
 
 /// O disco não comporta o arquivo agora; a importação espera em vez de falhar.
 #[derive(Debug)]
-struct NoSpace;
+pub struct NoSpace;
 impl std::fmt::Display for NoSpace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("sem espaço livre suficiente") }
 }
 impl std::error::Error for NoSpace {}
 
 pub struct Queue {
-    cfg: Config,
-    jobs: Mutex<HashMap<String, Entry>>,
+    pub cfg: Config,
+    pub jobs: Mutex<HashMap<String, Entry>>,
     wake: Notify,
+    pub wake_conversions: Notify,
     http: reqwest::Client,
-    jellyfin: reqwest::Client,
+    pub converter: reqwest::Client,
+    pub jellyfin: Jellyfin,
+    /// Medir um link baixa um pedaço dele; poucos de cada vez.
+    peeks: tokio::sync::Semaphore,
 }
 
 impl Queue {
-    pub fn open(cfg: Config, jellyfin: reqwest::Client) -> Result<Arc<Self>> {
+    pub fn open(cfg: Config, jellyfin: Jellyfin) -> Result<Arc<Self>> {
         // A pasta de downloads só guarda parciais, que recomeçam do zero.
         let staging = cfg.data.join("staging");
         std::fs::create_dir_all(&staging)?;
@@ -69,17 +79,23 @@ impl Queue {
         };
         let jobs = saved.into_iter().map(|mut job| {
             if !job.status.finished() { job.status = Status::Queued; job.downloaded = 0; }
+            job.versions.iter_mut().for_each(Version::restart);
             (job.id.clone(), Entry { job, cancel: CancellationToken::new() })
         }).collect();
         let http = crate::net::download_client(cfg.allow_private)?;
-        Ok(Arc::new(Self { cfg, jobs: Mutex::new(jobs), wake: Notify::new(), http, jellyfin }))
+        let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        Ok(Arc::new(Self {
+            cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(),
+            http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
+        }))
     }
 
-    pub fn add(&self, url: Url, media: Media) -> Result<Job> {
+    pub fn add(&self, url: Url, media: Media, versions: &[Kind]) -> Result<Job> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         let job = Job {
             id: uuid::Uuid::new_v4().to_string(), url, media, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
+            versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
         };
         let mut jobs = self.jobs.lock().unwrap();
         jobs.insert(job.id.clone(), Entry { job: job.clone(), cancel: CancellationToken::new() });
@@ -99,19 +115,26 @@ impl Queue {
     }
 
     /// Cancela o que está em andamento, ou tira da lista o que já terminou. Nunca apaga da biblioteca.
+    /// Com o original pronto, "em andamento" são as versões menores.
     pub fn remove(&self, id: &str) -> Result<Removal> {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(e) = jobs.get_mut(id) else { return Ok(Removal::NotFound) };
         let done = match e.job.status {
             Status::Processing => return Ok(Removal::Busy),
+            Status::Done if e.job.versions.iter().any(|v| !v.status.finished()) => {
+                e.job.versions.iter_mut().for_each(Version::cancel);
+                e.cancel.cancel();
+                Removal::Cancelled
+            }
             s if s.finished() => { jobs.remove(id); Removal::Removed }
             _ => { e.job.status = Status::Cancelled; e.cancel.cancel(); Removal::Cancelled }
         };
         self.save(&jobs)?;
+        self.wake_conversions.notify_one();
         Ok(done)
     }
 
-    fn save(&self, jobs: &HashMap<String, Entry>) -> Result<()> {
+    pub fn save(&self, jobs: &HashMap<String, Entry>) -> Result<()> {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         let list: Vec<&Job> = jobs.values().map(|e| &e.job).collect();
         let tmp = self.cfg.data.join("jobs.json.tmp");
@@ -140,7 +163,10 @@ impl Queue {
                     .min_by_key(|e| e.job.created_at).map(|e| (e.job.clone(), e.cancel.clone()))
             };
             match next {
-                Some((job, cancel)) => self.process(job, cancel).await,
+                Some((job, cancel)) => {
+                    self.process(job, cancel).await;
+                    self.wake_conversions.notify_one();
+                }
                 None => self.wake.notified().await,
             }
         }
@@ -226,6 +252,16 @@ impl Queue {
     }
 
     async fn finish(&self, job: &Job, part: &Path, dest: &Path) -> Result<()> {
+        self.place(&job.id, part, dest).await?;
+        // O arquivo já está salvo: se o aviso ao Jellyfin falhar, a importação continua valendo.
+        let warning = self.jellyfin.refresh().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}"));
+        tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
+        self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.status = Status::Done; });
+        Ok(())
+    }
+
+    /// Põe um arquivo pronto na biblioteca, sem nunca trocar um que já está lá.
+    pub async fn place(&self, id: &str, part: &Path, dest: &Path) -> Result<()> {
         let target = self.cfg.library.join(dest);
         let dir = target.parent().context("destino inválido")?;
         tokio::fs::create_dir_all(dir).await?;
@@ -233,7 +269,7 @@ impl Queue {
         if let Err(e) = tokio::fs::rename(part, &target).await {
             if e.kind() != std::io::ErrorKind::CrossesDevices { return Err(e.into()); }
             // Outro disco: copia com nome oculto para o Jellyfin nunca ver um arquivo pela metade.
-            let hidden = dir.join(format!(".{}.part", job.id));
+            let hidden = dir.join(format!(".{id}.part"));
             let copied = async {
                 tokio::fs::copy(part, &hidden).await?;
                 tokio::fs::File::open(&hidden).await?.sync_all().await?;
@@ -241,23 +277,32 @@ impl Queue {
             }.await;
             if let Err(e) = copied { let _ = tokio::fs::remove_file(&hidden).await; return Err(e.into()); }
         }
-        // O arquivo já está salvo: se o aviso ao Jellyfin falhar, a importação continua valendo.
-        let warning = self.refresh_library().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}"));
-        tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
-        self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.status = Status::Done; });
         Ok(())
     }
 
-    async fn refresh_library(&self) -> Result<()> {
-        let key = self.cfg.jellyfin_key.as_deref().context("JELLYFIN_API_KEY não configurada")?;
-        self.jellyfin.post(format!("{}/Library/Refresh", self.cfg.jellyfin))
-            .header("Authorization", format!("MediaBrowser Token=\"{key}\""))
-            .send().await?.error_for_status()?;
-        Ok(())
+    /// Mede o vídeo de um link pelo começo dele. `None` quando o começo não basta para saber.
+    pub async fn peek(&self, url: Url) -> Result<Option<(Probe, Option<u64>)>> {
+        let Some(base) = self.cfg.converter.as_deref() else { return Ok(None) };
+        let _turn = self.peeks.acquire().await?;
+        let part = self.cfg.data.join("staging").join(format!("medir-{}.part", uuid::Uuid::new_v4()));
+        let measured = tokio::time::timeout(Duration::from_secs(20), async {
+            let res = self.http.get(url).send().await?.error_for_status()?;
+            let total = res.content_length();
+            let (mut head, mut body) = (Vec::new(), res.bytes_stream());
+            while head.len() < PEEK && let Some(chunk) = body.next().await { head.extend_from_slice(&chunk?); }
+            drop(body);
+            tokio::fs::write(&part, head).await?;
+            let Some(mut probe) = self.probe(base, &part).await? else { return anyhow::Ok(None) };
+            // O arquivo medido está cortado; a taxa certa vem do tamanho anunciado.
+            probe.bitrate = total.map(|t| (t as f64 * 8.0 / probe.duration) as u64);
+            Ok(Some((probe, total)))
+        }).await;
+        let _ = tokio::fs::remove_file(&part).await;
+        measured.context("o link demorou demais")?
     }
 
     /// Bytes livres e capacidade do disco dos downloads.
-    fn space(&self) -> Result<(u64, u64)> {
+    pub fn space(&self) -> Result<(u64, u64)> {
         let s = rustix::fs::statvfs(&self.cfg.data)?;
         Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))
     }
