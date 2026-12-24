@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{Config, convert_queue::Version, jellyfin::Jellyfin, loans::Loan, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,9 @@ use url::Url;
 
 const SPACE_CHECK_EVERY: u64 = 64 << 20;
 const PEEK: usize = 4 << 20;
+const FUSE: u64 = 0x6573_5546;
+/// Só nos testes, por estar sempre montado.
+const PROC: u64 = if cfg!(test) { 0x9fa0 } else { FUSE };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -219,7 +222,7 @@ impl Queue {
                     self.update(&job.id, true, |j| { j.status = Status::WaitingSpace; j.downloaded = 0; });
                     tokio::select! {
                         _ = cancel.cancelled() => break Ok(()),
-                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                        _ = tokio::time::sleep(self.cfg.retry * 2) => {}
                     }
                 }
                 Err(e) => break Err(e),
@@ -243,6 +246,7 @@ impl Queue {
 
     /// Baixa para `part` e devolve o caminho final relativo à biblioteca.
     async fn download(&self, job: &Job, part: &Path) -> Result<PathBuf> {
+        self.library_mounted().await;
         self.update(&job.id, true, |j| j.status = Status::Downloading);
         let res = self.http.get(job.url.clone().context("sem link")?).send().await?.error_for_status()?;
         let head = |n: &str| res.headers().get(n).and_then(|v| v.to_str().ok());
@@ -256,11 +260,15 @@ impl Queue {
 
         let total = res.content_length();
         let (free, capacity) = self.space()?;
-        if total.unwrap_or(0).saturating_add(self.cfg.min_free) > capacity {
+        if self.room(total.unwrap_or(0)) > capacity {
             bail!("o arquivo não cabe neste disco");
         }
-        if total.unwrap_or(0).saturating_add(self.cfg.min_free) > free { return Err(NoSpace.into()); }
-        self.update(&job.id, false, |j| j.total = total);
+        if self.room(total.unwrap_or(0)) > free { return Err(NoSpace.into()); }
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            if !self.fits(self.reserved(&jobs, &job.id), total.unwrap_or(0)) { return Err(NoSpace.into()); }
+            if let Some(e) = jobs.get_mut(&job.id) { e.job.total = total; }
+        }
 
         let mut file = tokio::io::BufWriter::with_capacity(1 << 20, tokio::fs::File::create(part).await?);
         let (mut done, mut checked) = (0u64, 0u64);
@@ -273,6 +281,8 @@ impl Queue {
             if done - checked >= SPACE_CHECK_EVERY {
                 checked = done;
                 if self.space()?.0 < self.cfg.min_free { return Err(NoSpace.into()); }
+                // Sem tamanho anunciado, só dá para conferir o teto pelo caminho.
+                if total.is_none() && !self.fits(self.reserved(&self.jobs.lock().unwrap(), &job.id), done) { return Err(NoSpace.into()); }
             }
         }
         file.flush().await?;
@@ -292,6 +302,17 @@ impl Queue {
 
     /// Põe um arquivo pronto na biblioteca, sem nunca trocar um que já está lá.
     pub async fn place(&self, id: &str, part: &Path, dest: &Path) -> Result<()> {
+        loop {
+            self.library_mounted().await;
+            match self.try_place(id, part, dest).await {
+                // A montagem caiu no meio: o recebido continua aqui, e a cópia recomeça quando ela voltar.
+                Err(e) if part.exists() && !self.library_ready() => tracing::warn!("a biblioteca caiu durante a cópia: {e:#}"),
+                done => return done,
+            }
+        }
+    }
+
+    async fn try_place(&self, id: &str, part: &Path, dest: &Path) -> Result<()> {
         let target = self.cfg.library.join(dest);
         let dir = target.parent().context("destino inválido")?;
         tokio::fs::create_dir_all(dir).await?;
@@ -308,6 +329,25 @@ impl Queue {
             if let Err(e) = copied { let _ = tokio::fs::remove_file(&hidden).await; return Err(e.into()); }
         }
         Ok(())
+    }
+
+    /// Se a biblioteca está no lugar. Sem a montagem, a pasta existe, mas é do disco local.
+    pub fn library_ready(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if !self.cfg.library_is_mount { return true; }
+        let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev());
+        let Ok(library) = device(&self.cfg.library) else { return false };
+        // No contêiner a pasta é sempre um ponto de montagem; o que muda é o tipo do que está nela.
+        let kind = rustix::fs::statfs(&self.cfg.library).map(|s| s.f_type as u64);
+        device(&self.cfg.data).is_ok_and(|data| data != library) && kind.is_ok_and(|k| matches!(k, FUSE | PROC))
+    }
+
+    pub async fn library_mounted(&self) {
+        let mut told = false;
+        while !self.library_ready() {
+            if !std::mem::replace(&mut told, true) { tracing::warn!("a biblioteca não está montada; esperando"); }
+            tokio::time::sleep(self.cfg.retry).await;
+        }
     }
 
     /// Mede o vídeo de um link pelo começo dele. `None` quando o começo não basta para saber.
@@ -332,6 +372,27 @@ impl Queue {
     }
 
     /// Bytes livres e capacidade do disco dos downloads.
+    /// O que as outras importações e as conversões em andamento ocupam ou vão ocupar.
+    pub fn reserved(&self, jobs: &HashMap<String, Entry>, except: &str) -> u64 {
+        jobs.values().map(|Entry { job, .. }| {
+            let own = matches!(job.status, Status::Downloading | Status::Processing) && job.id != except;
+            let import = if own { job.total.unwrap_or(0).max(job.downloaded) } else { 0 };
+            let versions = job.versions.iter().filter(|v| v.status == VersionStatus::Converting);
+            versions.filter_map(|v| v.estimate).fold(import, u64::saturating_add)
+        }).fold(0, u64::saturating_add)
+    }
+
+    /// Se cabe no teto. O que passa dele sozinho não esperaria nunca: entra quando não há mais nada.
+    pub fn fits(&self, reserved: u64, size: u64) -> bool {
+        reserved == 0 || reserved.saturating_add(size) <= self.cfg.max_staging
+    }
+
+    /// Quanto precisa estar livre para receber um arquivo. Numa biblioteca montada, ele ainda
+    /// ocupa o cache de envio, neste mesmo disco, enquanto o recebido não é apagado.
+    pub fn room(&self, size: u64) -> u64 {
+        size.saturating_mul(if self.cfg.library_is_mount { 2 } else { 1 }).saturating_add(self.cfg.min_free)
+    }
+
     pub fn space(&self) -> Result<(u64, u64)> {
         let s = rustix::fs::statvfs(&self.cfg.data)?;
         Ok((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize))

@@ -68,6 +68,8 @@ impl Queue {
     pub async fn run_conversions(self: Arc<Self>) {
         let Some(base) = self.cfg.converter.clone() else { return };
         loop {
+            // Sem a biblioteca, medir ou converter falharia por culpa de ninguém.
+            self.library_mounted().await;
             let result = match self.next_step() {
                 Some(Step::Plan(job)) => self.plan(&base, &job).await,
                 Some(Step::Convert(job, kind, cancel)) => self.convert(&base, &job, kind, cancel).await,
@@ -177,7 +179,8 @@ impl Queue {
 
     async fn convert_into(&self, base: &str, job: &Job, kind: Kind, part: &Path) -> Result<()> {
         let estimate = job.versions.iter().find(|v| v.kind == kind).and_then(|v| v.estimate).unwrap_or(0);
-        if estimate.saturating_add(self.cfg.min_free) > self.space()?.0 { return Err(NoSpace.into()); }
+        if self.room(estimate) > self.space()?.0 { return Err(NoSpace.into()); }
+        if !self.fits(self.reserved(&self.jobs.lock().unwrap(), ""), estimate) { return Err(NoSpace.into()); }
         self.update_version(&job.id, kind, true, |v| v.status = VersionStatus::Converting);
         let input = self.cfg.library.join(job.path.as_deref().context("sem arquivo")?);
         if !input.exists() { bail!("o original não está mais na biblioteca"); }

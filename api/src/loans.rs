@@ -66,8 +66,10 @@ impl Queue {
         let stale: Vec<String> = self.loans.lock().unwrap().iter().filter(|(_, l)| l.pc == pc && !l.finishing).map(|(t, _)| t.clone()).collect();
         for token in stale { self.give_back(&token, false, true); }
 
+        if !self.library_ready() { return Ok(None); }
         let free = self.space()?.0;
         let mut jobs = self.jobs.lock().unwrap();
+        let reserved = self.reserved(&jobs, "");
         let mut waiting: Vec<_> = jobs.values_mut().filter(|e| e.job.status == Status::Done && e.job.prefer_pc).collect();
         waiting.sort_by_key(|e| e.job.created_at);
         let mut task = None;
@@ -77,7 +79,7 @@ impl Queue {
             let Some(estimate) = v.estimate else { continue };
             // O teto de taxa é uma média; trechos curtos passam um pouco dele.
             let limit = estimate + estimate / 5 + CHUNK as u64;
-            if limit.saturating_add(self.cfg.min_free) > free { v.status = VersionStatus::WaitingSpace; continue; }
+            if self.room(limit) > free || !self.fits(reserved, estimate) { v.status = VersionStatus::WaitingSpace; continue; }
             v.status = VersionStatus::Converting;
             v.on_pc = true;
             v.pc_tries += 1;

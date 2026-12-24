@@ -22,6 +22,10 @@ async fn env_with(allow_private: bool, min_free: u64, converter: Option<String>)
 }
 
 async fn env_for_pc(allow_private: bool, min_free: u64, converter: Option<String>, loan_ttl: Duration, pc_wait: Duration) -> Env {
+    env_capped(allow_private, min_free, converter, loan_ttl, pc_wait, u64::MAX).await
+}
+
+async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String>, loan_ttl: Duration, pc_wait: Duration, max_staging: u64) -> Env {
     let made = Made::default();
     let refreshed = Arc::new(AtomicUsize::new(0));
     let r = refreshed.clone();
@@ -56,9 +60,9 @@ async fn env_for_pc(allow_private: bool, min_free: u64, converter: Option<String
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config {
         jellyfin: files.clone(), jellyfin_key: Some("k".into()), library: dir.path().join("lib"),
-        data: dir.path().join("data"), min_free, allow_private,
+        data: dir.path().join("data"), min_free, max_staging, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
-        loan_ttl, pc_wait,
+        loan_ttl, pc_wait, library_is_mount: false,
     };
     let (app, queue) = build(cfg).unwrap();
     tokio::spawn(queue.clone().run_conversions());
@@ -159,7 +163,7 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
     let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None }, &[], false).unwrap();
@@ -560,4 +564,49 @@ async fn copies_never_leave_the_library_or_split_a_film_in_two() {
     }
     for item in ["f2", "f3", "f4", "f5", "aa"] { assert_eq!(e.copies("copies", json!({"item": item, "versions": ["720p"]})).await.1, json!({"added": 0})); }
     assert_eq!(e.copies("copies", json!({"item": "x&y", "versions": []})).await.0, 500);
+}
+
+#[tokio::test]
+async fn nothing_is_written_where_the_library_should_be_mounted() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
+        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true };
+    std::fs::create_dir(dir.path().join("lib")).unwrap();
+    let part = dir.path().join("a.part");
+    std::fs::write(&part, "filme").unwrap();
+    let jellyfin = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into() };
+    let q = Queue::open(cfg, jellyfin.clone()).unwrap();
+    let put = q.place("a", &part, std::path::Path::new("movies/A/A.mkv"));
+    assert!(tokio::time::timeout(Duration::from_millis(100), put).await.is_err(), "espera a montagem voltar");
+    assert!(part.exists() && std::fs::read_dir(dir.path().join("lib")).unwrap().count() == 0);
+    // /proc está sempre montado.
+    let q = Queue::open(Config { library: "/proc".into(), ..q.cfg.clone() }, jellyfin).unwrap();
+    assert!(q.library_ready());
+    assert_eq!(q.room(5), 10, "o recebido e o cache de envio");
+}
+
+#[tokio::test]
+async fn what_does_not_fit_under_the_cap_waits_its_turn() {
+    // A versão em 720p reserva 3,16 MB, e o filme tem 0,3 MB.
+    let (url, _) = fake_converter("ok").await;
+    let e = env_capped(true, 0, Some(url), LONG, LONG, 3_300_000).await;
+    let (a, b) = (e.for_pc("A").await, e.for_pc("B").await);
+    e.wait(&b, "done").await;
+    assert_eq!(e.claim().await["job"], json!(a));
+    let (s, _) = e.pc("POST", "", r#"{"pc":"outro"}"#).await;
+    assert_eq!((s, &e.version(&b).await["status"]), (204, &json!("waiting_space")), "duas conversões passariam do teto");
+    let c = e.import("filme.mkv", "C").await;
+    e.wait(&c, "waiting_space").await;
+    assert!(!e.lib("movies/C (2026)").exists());
+
+    e.call("DELETE", &format!("/{a}"), "admin", None).await;
+    e.wait(&c, "done").await;
+    assert_eq!(e.claim().await["job"], json!(b));
+}
+
+#[tokio::test]
+async fn a_file_above_the_cap_still_comes_in_alone() {
+    let e = env_capped(true, 0, None, LONG, LONG, 1000).await;
+    let id = e.import("filme.mkv", "Enorme").await;
+    e.wait(&id, "done").await;
 }

@@ -15,7 +15,6 @@ Adiado em 2026-12-24: sem tela 4K/HDR para testar (a do notebook é 1080p SDR).
 
 ## Importação
 - Torrent (qBittorrent atrás de gluetun), desligado até haver VPN com P2P.
-- Envio ao Google Drive via rclone.
 - Retomar downloads interrompidos em vez de recomeçar.
 
 ## Versões menores (720p e 1080p leve)

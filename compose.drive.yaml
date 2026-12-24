@@ -1,0 +1,90 @@
+# Biblioteca no Google Drive. Para ligar, no .env:
+#   COMPOSE_FILE=compose.yaml:compose.drive.yaml
+# O rclone monta o Drive (veja drive.sh), e os outros contêineres o enxergam em /media/drive:
+# são esses os caminhos a cadastrar no Jellyfin, como /media/drive/movies.
+# Bancos, cache e downloads continuam no disco local.
+
+services:
+  rclone:
+    image: rclone/rclone:${RCLONE_VERSION:-1.75}
+    entrypoint: ["/bin/sh", "/drive.sh"]
+    command:
+      - mount
+      - ${DRIVE_REMOTE:-gdrive:Autoflix}
+      - --config=/config/rclone.conf
+      - --cache-dir=/cache
+      - --allow-other
+      - --uid=${PUID:-1000}
+      - --gid=${PGID:-1000}
+      - --umask=022
+      # Escreve primeiro no disco e envia depois; o que falta enviar sobrevive a reinícios.
+      - --vfs-cache-mode=full
+      - --vfs-cache-max-size=${DRIVE_CACHE_SIZE:-40G}
+      - --vfs-cache-min-free-space=${DRIVE_CACHE_MIN_FREE:-10G}
+      - --vfs-cache-max-age=168h
+      - --vfs-read-chunk-size=16M
+      # Em disco: uns três minutos de um 4K de streaming, para o Drive engasgar sem ninguém notar.
+      - --vfs-read-ahead=512M
+      - --buffer-size=16M
+      - --dir-cache-time=168h
+      - --poll-interval=1m
+      - --transfers=2
+      - --drive-chunk-size=64M
+      - --log-level=INFO
+    volumes:
+      - ./drive.sh:/drive.sh:ro
+      # O rclone renova aqui o acesso à conta.
+      - ./drive/config:/config:z
+      - ./drive/cache:/cache:z
+      - type: bind
+        source: ./drive/mount
+        target: /drive
+        bind: { propagation: rshared }
+    # Montar exige isto, e só este contêiner tem.
+    devices: [/dev/fuse]
+    cap_add: [SYS_ADMIN]
+    security_opt: ["apparmor:unconfined", "label:disable"]
+    mem_limit: ${RCLONE_MEMORY:-1g}
+    # Desmontar direito e guardar o estado do cache leva um instante.
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "mountpoint -q /drive/ro/drive && timeout 20 ls /drive/ro/drive >/dev/null"]
+      interval: 15s
+      timeout: 25s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  jellyfin:
+    volumes:
+      - ./jellyfin/config:/config:z
+      - ./jellyfin/cache:/cache:z
+      - type: bind
+        source: ./drive/mount/ro
+        target: /media
+        bind: { propagation: rslave }
+    depends_on: { rclone: { condition: service_healthy } }
+
+  api:
+    environment:
+      LIBRARY_PATH: /media/drive
+      JELLYFIN_LIBRARY_PATH: /media/drive
+      LIBRARY_IS_MOUNT: "true"
+      MAX_STAGING_GB: ${MAX_STAGING_GB:-40}
+    volumes:
+      - ./api-data:/data:z
+      - type: bind
+        source: ./drive/mount/rw
+        target: /media
+        bind: { propagation: rslave }
+    depends_on: { rclone: { condition: service_healthy } }
+
+  converter:
+    environment: { LIBRARY_PATH: /media/drive }
+    volumes:
+      - ./api-data/staging:/data/staging:z
+      - type: bind
+        source: ./drive/mount/ro
+        target: /media
+        bind: { propagation: rslave }
+    depends_on: { rclone: { condition: service_healthy } }

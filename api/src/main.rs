@@ -25,6 +25,8 @@ pub struct Config {
     pub library: PathBuf,
     pub data: PathBuf,
     pub min_free: u64,
+    /// Quanto os downloads e as conversões em andamento ocupam juntos, no máximo.
+    pub max_staging: u64,
     pub allow_private: bool,
     /// Endereço do conversor; sem ele, só o original é guardado.
     pub converter: Option<String>,
@@ -36,6 +38,8 @@ pub struct Config {
     pub loan_ttl: Duration,
     /// Quanto as versões esperam por um PC antes de o servidor assumir.
     pub pc_wait: Duration,
+    /// A biblioteca vem de outro lugar, como o Google Drive, e pode não estar montada.
+    pub library_is_mount: bool,
 }
 
 #[derive(Clone)]
@@ -230,7 +234,12 @@ async fn main() -> Result<()> {
         retry: Duration::from_secs(30),
         loan_ttl: Duration::from_secs(120),
         pc_wait: Duration::from_secs(30 * 60),
+        library_is_mount: var("LIBRARY_IS_MOUNT").as_deref() == Some("true"),
         min_free: var("MIN_FREE_GB").map_or(Ok(30), |v| v.parse::<u64>()).context("MIN_FREE_GB inválido")? << 30,
+        max_staging: match var("MAX_STAGING_GB") {
+            Some(v) => v.parse::<u64>().context("MAX_STAGING_GB inválido")? << 30,
+            None => u64::MAX,
+        },
         allow_private: var("ALLOW_PRIVATE_HOSTS").as_deref() == Some("true"),
     };
     if cfg.allow_private { tracing::warn!("ALLOW_PRIVATE_HOSTS ligado: use só em testes"); }
