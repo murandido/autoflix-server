@@ -954,3 +954,18 @@ async fn a_video_still_being_converted_keeps_its_name() {
     assert_eq!(e.retag("f1", &[file], Some("dubbed")).await.0, 409);
     assert!(e.lib(file).exists());
 }
+
+#[tokio::test]
+async fn tells_when_backups_stop() {
+    let e = env(true, 0).await;
+    let ask = async |who: &str| {
+        let r = e.http.get(format!("{}/autoflix/backup", e.api)).header("Authorization", who).send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    assert_eq!(ask("comum").await.0, 403);
+    assert_eq!(ask("admin").await, (200, Value::Null));
+    let mark = std::fs::File::create(e.dir.path().join("data/last-backup")).unwrap();
+    assert_eq!(ask("admin").await.1, json!({"days": 0, "late": false}));
+    mark.set_modified(std::time::SystemTime::now() - Duration::from_secs(4 * 86400 + 60)).unwrap();
+    assert_eq!(ask("admin").await.1, json!({"days": 4, "late": true}));
+}

@@ -36,7 +36,50 @@ Nem o `.env` nem o `rclone.conf` entram no repositório.
 8. Crie uma chave de API, guarde em `JELLYFIN_API_KEY` no `.env` e rode `docker compose up -d --wait` de novo.
 9. Copie `autoflix.caddy` para `/srv/sites`, valide e só então recarregue o Caddy, sem reiniciá-lo. Se a validação falhar, tire o arquivo na hora.
 
+## Backup
+
+Todo dia, às 4h30, `backup.py` guarda usuários, progresso, favoritos, bibliotecas, capas, a lista de importações, o `compose.yaml` e o `.env` na pasta `Autoflix-backup` do Drive, sem parar o Jellyfin. Ficam 7 diários, 4 semanais e 6 mensais. O app avisa os administradores se o último passar de 3 dias.
+
+Os vídeos já estão no Drive e não entram. A autorização do Drive também não, para não ficar guardada em mais um lugar.
+
+### Instalar
+
+1. **No seu PC**, crie as duas chaves. A pública tranca os backups, e só a privada os abre:
+
+   ```bash
+   export GNUPGHOME=$(mktemp -d)
+   gpg --batch --passphrase '' --quick-gen-key "Autoflix backup" default default never
+   gpg --armor --export > chave.asc
+   (umask 077; gpg --armor --export-secret-keys > autoflix-backup-privada.asc)
+   gpgconf --kill all; rm -r "$GNUPGHOME"; unset GNUPGHOME
+   ```
+
+2. Guarde o conteúdo de `autoflix-backup-privada.asc` no gerenciador de senhas. **Sem ela, ninguém abre os backups**, e ela nunca vai para a VPS.
+3. Na VPS, crie `/srv/apps/autoflix/backup` com modo 700 e ponha ali `chave.asc` e `vps/backup.py`.
+4. Copie `autoflix-backup.service` e `autoflix-backup.timer` para `/etc/systemd/system` e faça o primeiro na hora:
+
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl start autoflix-backup.service && sudo systemctl enable --now autoflix-backup.timer
+   journalctl -u autoflix-backup -n 20
+   ```
+
+### Restaurar
+
+1. Baixe o backup de `Autoflix-backup` pelo site do Drive e abra-o no PC, numa pasta nova. O que sai dali não está trancado: tem o `.env` e os usuários.
+
+   ```bash
+   python3 vps/backup.py abrir autoflix-AAAA-MM-DDT043000.tar.zst.gpg autoflix-backup-privada.asc volta
+   ```
+
+2. Na VPS, com os contêineres parados (`docker compose down`), tire do lugar `jellyfin/config` e `api-data`, sem apagar, e ponha os de `volta`. Numa máquina nova, siga a primeira subida com os arquivos de `volta` e pule o assistente, as bibliotecas e a chave de API, que já vêm prontos.
+3. Tudo dentro de `jellyfin/config` e `api-data` precisa ser do usuário de `PUID`. Recrie `api-data/staging`.
+4. Se a autorização do Drive se perdeu, refaça com `rclone config` e **com o mesmo cliente do Google Cloud**: o acesso só alcança os arquivos que esse cliente criou. Com outro, a biblioteca aparece vazia.
+5. Suba com `docker compose up -d --wait` e instale o backup de novo.
+
 ## Bom saber
+
+- Os backups ficam na mesma conta do Google que os vídeos. Perder a conta é perder os dois.
 
 - O painel troca só as imagens. Mudanças no `compose.yaml` são copiadas à mão.
 - Voltar uma versão não desfaz o que mudou nos dados.

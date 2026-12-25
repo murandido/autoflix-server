@@ -1,0 +1,24 @@
+[Unit]
+Description=Backup do Autoflix no Google Drive
+Wants=network-online.target
+After=network-online.target docker.service
+# Quatro tentativas, e só no dia seguinte de novo.
+StartLimitIntervalSec=6h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+User=deploy
+ExecStart=/usr/bin/python3 /srv/apps/autoflix/backup/backup.py fazer
+TimeoutStartSec=2h
+# Uma falha passageira do Drive não custa o dia.
+Restart=on-failure
+RestartSec=15min
+# Cede a vez a quem está assistindo.
+Nice=15
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/srv/apps/autoflix/backup /srv/apps/autoflix/api-data /srv/apps/autoflix/jellyfin/config/data
+ProtectHome=true
+PrivateTmp=true

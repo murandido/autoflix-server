@@ -1,3 +1,4 @@
+mod backup;
 mod carry;
 mod convert_queue;
 mod converter;
@@ -128,6 +129,9 @@ async fn add_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(ta
 async fn remove_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(n): Query<Named>) -> Reply<StatusCode> {
     app.queue.remove_subtitle(&at.item, &at.file, &n.name).await.map(|()| StatusCode::NO_CONTENT)
 }
+async fn last_backup(State(app): State<App>) -> Reply<Response> {
+    Ok(Json(backup::last(&app.queue.cfg.data).await?).into_response())
+}
 async fn retag(State(app): State<App>, Json(r): Json<retag::Retag>) -> Reply<Response> {
     let (changed, item) = app.queue.retag(r).await?;
     Ok(Json(serde_json::json!({ "changed": changed, "item": item })).into_response())
@@ -208,6 +212,7 @@ fn router(app: App, allow_private: bool) -> Router {
     Router::new()
         .route("/autoflix/imports", get(|State(app): State<App>| async move { Json::<Vec<Job>>(app.queue.list()) }).post(create))
         .route("/autoflix/imports/{id}", get(one).delete(remove))
+        .route("/autoflix/backup", get(last_backup))
         .route("/autoflix/estimate", post(estimate))
         .route("/autoflix/library/estimate", post(estimate_copies))
         .route("/autoflix/library/copies", post(add_copies))

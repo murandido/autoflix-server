@@ -1,0 +1,10 @@
+[Unit]
+Description=Backup diário do Autoflix
+
+[Timer]
+OnCalendar=*-*-* 04:30
+# Se a máquina estava desligada na hora, faz ao ligar.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
