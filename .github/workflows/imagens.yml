@@ -1,10 +1,11 @@
 name: Imagens
 
 # Testa e publica as imagens da VPS, que é ARM. A versão segue o formato que o Projerchestral
-# sabe ordenar, e as duas imagens saem sempre com a mesma.
+# sabe ordenar, e as duas imagens saem sempre com a mesma. Só uma branch publica: a numeração é
+# uma só, e o painel tomaria a última imagem de qualquer uma pela mais nova.
 on:
   push:
-    branches: [main, google-drive]
+    branches: [google-drive]
     paths: ["api/**", ".github/workflows/imagens.yml"]
   workflow_dispatch:
 
@@ -17,6 +18,8 @@ concurrency:
 
 jobs:
   publicar:
+    # Vale também para quando alguém roda à mão.
+    if: github.ref == 'refs/heads/google-drive'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
