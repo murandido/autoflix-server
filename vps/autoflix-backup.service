@@ -22,3 +22,5 @@ ProtectSystem=strict
 ReadWritePaths=/srv/apps/autoflix/backup /srv/apps/autoflix/api-data /srv/apps/autoflix/jellyfin/config/data
 ProtectHome=true
 PrivateTmp=true
+# A pasta do usuário fica fora de alcance, e o docker procura a dele lá.
+Environment=DOCKER_CONFIG=/tmp
