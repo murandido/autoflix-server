@@ -87,7 +87,7 @@ services:
     restart: unless-stopped
 
   autoflix-api:
-    image: ghcr.io/murandido/autoflix-api:build-7-ad3827b
+    image: ghcr.io/murandido/autoflix-api:build-8-0e862ba
     user: "${PUID}:${PGID}"
     environment:
       JELLYFIN_URL: http://autoflix-jellyfin:8096
@@ -130,7 +130,7 @@ services:
 
   # Sem internet e sem poder escrever na biblioteca.
   converter:
-    image: ghcr.io/murandido/autoflix-converter:build-7-ad3827b
+    image: ghcr.io/murandido/autoflix-converter:build-8-0e862ba
     user: "${PUID}:${PGID}"
     environment:
       LIBRARY_PATH: /media/drive
