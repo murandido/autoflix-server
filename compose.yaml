@@ -38,6 +38,7 @@ services:
     environment:
       JELLYFIN_URL: http://jellyfin:8096
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      TMDB_TOKEN: ${TMDB_TOKEN:-}
       LIBRARY_PATH: /media
       DATA_PATH: /data
       MIN_FREE_GB: ${MIN_FREE_GB:-30}

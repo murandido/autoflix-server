@@ -4,9 +4,19 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use reqwest::{Client, Method, RequestBuilder};
 use serde_json::{Value, json};
+use std::{sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use tokio::sync::Mutex;
+
+/// Até uma varredura pedida aparecer como em andamento.
+const STARTING: Duration = Duration::from_millis(if cfg!(test) { 60 } else { 3000 });
+const TRIES: usize = 100;
+
+/// Pedir uma varredura com outra em andamento cancela a primeira e perde a segunda: aqui elas esperam a vez.
+#[derive(Default)]
+pub struct Scans { asked: Mutex<Option<Instant>>, waiting: AtomicBool }
 
 #[derive(Clone)]
-pub struct Jellyfin { pub http: Client, pub base: String, pub key: Option<String>, /** A biblioteca, no caminho que o Jellyfin enxerga. */ pub library: String }
+pub struct Jellyfin { pub http: Client, pub base: String, pub key: Option<String>, /** A biblioteca, no caminho que o Jellyfin enxerga. */ pub library: String, pub scans: Arc<Scans> }
 
 impl Jellyfin {
     fn call(&self, method: Method, path: &str) -> Result<RequestBuilder> {
@@ -16,7 +26,7 @@ impl Jellyfin {
 
     /// Itens da biblioteca, com os arquivos de cada um.
     pub async fn items(&self, query: &[(&str, &str)]) -> Result<Vec<Value>> {
-        let res = self.call(Method::GET, "/Items")?.query(query).query(&[("fields", "Path,MediaSources,MediaStreams")]).send().await?.error_for_status()?;
+        let res = self.call(Method::GET, "/Items")?.query(query).query(&[("fields", "Path,MediaSources,MediaStreams,ProviderIds")]).send().await?.error_for_status()?;
         let mut all: Value = res.json().await?;
         Ok(match all["Items"].take() { Value::Array(items) => items, _ => vec![] })
     }
@@ -74,8 +84,40 @@ impl Jellyfin {
         Ok(on.flat_map(|s| [&s["NowPlayingItem"]["Id"], &s["PlayState"]["MediaSourceId"]]).filter_map(|v| v.as_str().map(Into::into)).collect())
     }
 
+    /// Pede para varrer a biblioteca. Com uma varredura em andamento, fica para quando ela acabar;
+    /// os pedidos feitos nessa espera viram um só.
     pub async fn refresh(&self) -> Result<()> {
+        {
+            let mut asked = self.scans.asked.lock().await;
+            if !self.busy(*asked).await { return self.scan(&mut asked).await; }
+        }
+        if self.scans.waiting.swap(true, Ordering::SeqCst) { return Ok(()); }
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut failed = 0;
+            loop {
+                tokio::time::sleep(STARTING).await;
+                let mut asked = me.scans.asked.lock().await;
+                if me.busy(*asked).await { continue; }
+                // Antes do pedido: o que chegar daqui em diante pode já não entrar nesta varredura.
+                me.scans.waiting.store(false, Ordering::SeqCst);
+                let Err(e) = me.scan(&mut asked).await else { return };
+                failed += 1;
+                if failed == TRIES { return tracing::warn!("o Jellyfin não foi avisado do que chegou: {e:#}"); }
+                // Se outro pedido já assumiu a espera, ele leva este junto.
+                if me.scans.waiting.swap(true, Ordering::SeqCst) { return; }
+            }
+        });
+        Ok(())
+    }
+
+    async fn busy(&self, asked: Option<Instant>) -> bool {
+        asked.is_some_and(|t| t.elapsed() < STARTING) || self.scanning().await.unwrap_or(false)
+    }
+
+    async fn scan(&self, asked: &mut Option<Instant>) -> Result<()> {
         self.call(Method::POST, "/Library/Refresh")?.send().await?.error_for_status()?;
+        *asked = Some(Instant::now());
         Ok(())
     }
 

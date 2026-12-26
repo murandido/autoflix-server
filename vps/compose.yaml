@@ -91,6 +91,7 @@ services:
     environment:
       JELLYFIN_URL: http://autoflix-jellyfin:8096
       JELLYFIN_API_KEY: ${JELLYFIN_API_KEY:-}
+      TMDB_TOKEN: ${TMDB_TOKEN:-}
       LIBRARY_PATH: /media/drive
       JELLYFIN_LIBRARY_PATH: /media/drive
       LIBRARY_IS_MOUNT: "true"

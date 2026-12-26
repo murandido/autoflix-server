@@ -50,7 +50,8 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
         .route("/Users/{id}/Policy", post(|State(made): State<Made>, Path(id): Path<String>, Json(b): Json<Value>| async move {
             made.lock().unwrap().push(json!({"user": id, "policy": b})); StatusCode::NO_CONTENT }))
         .route("/Items", get(move |Query(q): Query<std::collections::HashMap<String, String>>| async move {
-            let all = if q.get("includeItemTypes").is_some_and(|t| t == "Movie,Episode") { on_disk(&lib) } else { shelf(&q) };
+            let all = if q.get("includeItemTypes").is_some_and(|t| t == "Movie,Episode") { on_disk(&lib) }
+                else if q.get("includeItemTypes").is_some_and(|t| t == "Movie,Series") { owned() } else { shelf(&q) };
             Json(json!({"Items": all})) }))
         .route("/Items/{id}", get(|Path(id): Path<String>| async move { Json(json!({"Id": id, "Name": "Corrigido", "ImageTags": {"Primary": "x"}})) })
             .post(|State(made): State<Made>, Path(id): Path<String>, Json(b): Json<Value>| async move { made.lock().unwrap().push(json!({"details": id, "is": b})); StatusCode::NO_CONTENT }))
@@ -63,6 +64,21 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
                 made.lock().unwrap().push(json!({"marks": id, "user": q["userId"], "is": b})); StatusCode::NO_CONTENT }))
         .route("/ScheduledTasks", get(|| async { Json(json!([{"Key": "RefreshLibrary", "State": "Idle"}])) }))
         .route("/Sessions", get(|State(made): State<Made>| async move { Json(made.lock().unwrap().iter().filter(|m| m["NowPlayingItem"].is_object()).cloned().collect::<Vec<_>>()) }))
+        .route("/3/search/multi", get(|State(made): State<Made>, h: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            if h[AUTHORIZATION] != "Bearer chave.de.teste" { return StatusCode::UNAUTHORIZED.into_response(); }
+            made.lock().unwrap().push(json!({"asked": q["query"], "in": q["language"]}));
+            Json(json!({"results": match q["query"].as_str() {
+                "Duna" => json!([
+                    {"media_type": "movie", "id": 841, "title": "Duna", "original_title": "Dune", "release_date": "1984-12-14", "poster_path": null, "overview": ""},
+                    {"media_type": "person", "id": 3, "name": "Duna"},
+                    {"media_type": "movie", "id": 438631, "title": "Duna", "original_title": "Dune", "release_date": "2021-09-15", "poster_path": "/p.jpg", "overview": "Areia."},
+                    {"media_type": "movie", "id": 5, "title": "Duna sem data", "release_date": ""},
+                ]),
+                "Dark" => json!([{"media_type": "tv", "id": 2883, "name": "Sombras da Noite", "original_name": "Dark Shadows", "first_air_date": "1966-06-27"}, {"media_type": "tv", "id": 70523, "name": "Dark", "original_name": "Dark", "first_air_date": "2017-12-01"}]),
+                _ => json!([]),
+            }})).into_response() }))
+        .route("/3/tv/70523", get(|| async { Json(json!({"id": 70523, "name": "Dark", "first_air_date": "2017-12-01", "external_ids": {"tvdb_id": 334824},
+            "seasons": [{"season_number": 0, "name": "Especiais", "episode_count": 1}, {"season_number": 1, "name": "Temporada 1", "episode_count": 10}]})) }))
         .route("/filme.mkv", get(|| async { vec![7u8; 300_000] }))
         .route("/pagina.mkv", get(|| async { axum::response::Html("oi") }))
         .route("/lento.mkv", get(|| async {
@@ -76,7 +92,7 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
         jellyfin: files.clone(), jellyfin_key: Some("k".into()), library: dir.path().join("lib"),
         data: dir.path().join("data"), min_free, max_staging, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
-        loan_ttl, pc_wait, library_is_mount: false,
+        loan_ttl, pc_wait, library_is_mount: false, tmdb: files.clone(), tmdb_token: Some("chave.de.teste".into()),
     };
     let (app, queue) = build(cfg).unwrap();
     tokio::spawn(queue.clone().run_conversions());
@@ -177,10 +193,10 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
-    let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into() };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
+    let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into(), scans: Default::default() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
-    let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, &[], false).unwrap();
+    let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, None, &[], false).unwrap();
     std::fs::write(dir.path().join("staging/velho.part"), "x").unwrap();
     drop(q);
     let q = Queue::open(cfg, c).unwrap();
@@ -603,12 +619,12 @@ async fn copies_never_leave_the_library_or_split_a_film_in_two() {
 #[tokio::test]
 async fn nothing_is_written_where_the_library_should_be_mounted() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
         retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let part = dir.path().join("a.part");
     std::fs::write(&part, "filme").unwrap();
-    let jellyfin = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into() };
+    let jellyfin = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into(), scans: Default::default() };
     let q = Queue::open(cfg, jellyfin.clone()).unwrap();
     let put = q.place("a", &part, std::path::Path::new("movies/A/A.mkv"));
     assert!(tokio::time::timeout(Duration::from_millis(100), put).await.is_err(), "espera a montagem voltar");
@@ -719,11 +735,11 @@ async fn cancelling_an_upload_frees_its_place_for_the_next() {
 #[tokio::test]
 async fn an_upload_survives_a_server_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
+    let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
         allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
-    let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into() }).unwrap();
-    let new = |title: &str, size: usize| uploads::NewUpload { name: "a.mkv".into(), size: size as u64, media: serde_json::from_value(film(title)).unwrap(), versions: vec![], prefer_pc: false };
+    let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into(), scans: Default::default() }).unwrap();
+    let new = |title: &str, size: usize| uploads::NewUpload { ids: None, name: "a.mkv".into(), size: size as u64, media: serde_json::from_value(film(title)).unwrap(), versions: vec![], prefer_pc: false };
 
     let q = open();
     let half = q.add_upload(new("Metade", PIECE + 5)).map_err(|e| e.1).unwrap().id;
@@ -978,7 +994,7 @@ async fn says_what_has_not_reached_the_drive() {
     let file = "movies/Filme (2026)/Filme (2026).mkv";
     let mut cfg = e.queue.cfg.clone();
     cfg.library_is_mount = true;
-    let queue = Queue::open(cfg, Jellyfin { http: reqwest::Client::new(), base: e.files.clone(), key: None, library: "/media".into() }).unwrap();
+    let queue = Queue::open(cfg, Jellyfin { http: reqwest::Client::new(), base: e.files.clone(), key: None, library: "/media".into(), scans: Default::default() }).unwrap();
     let job = async || queue.with_drive(queue.list()).await.pop().unwrap();
     assert_eq!(json!(job().await)["drive"], Value::Null);
 
@@ -999,4 +1015,113 @@ async fn says_what_has_not_reached_the_drive() {
     assert_eq!(json!(queue.waiting_for_drive().await)["waiting"], 0);
     std::fs::write(e.dir.path().join("enviando.json"), r#"{"queue": {"queue": null}, "stats": {}}"#).unwrap();
     assert_eq!(json!(job().await)["drive"], Value::Null);
+}
+
+/// O que o Jellyfin simulado sabe de quem é cada título. A cópia de "Dark" não conta.
+fn owned() -> Vec<Value> {
+    vec![json!({"Type": "Movie", "Id": "f1", "Path": "/media/movies/Duna (1984)/Duna (1984).mkv", "ProviderIds": {"Tmdb": "841"}}),
+        json!({"Type": "Series", "Id": "5c", "Path": "/media/series-720p/Dark", "ProviderIds": {"Tmdb": "70523"}}),
+        json!({"Type": "Series", "Id": "5e", "Path": "/media/series/Dark", "ProviderIds": {"Tmdb": "70523"}}),
+        // O mesmo número, mas de filme: não é a série.
+        json!({"Type": "Movie", "Id": "xx", "Path": "/media/movies/X/X.mkv", "ProviderIds": {"Tmdb": "70523"}})]
+}
+
+impl Env {
+    async fn ask(&self, path: &str) -> (u16, Value) {
+        let r = self.http.get(format!("{}/autoflix/{path}", self.api)).header("Authorization", "admin").send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn finds_titles_and_what_is_already_there() {
+    let e = env(true, 0).await;
+    let years = |v: &Value| v.as_array().unwrap().iter().map(|f| f["year"].clone()).collect::<Vec<_>>();
+    let (s, all) = e.ask("search?q=Duna&language=pt-BR").await;
+    assert_eq!((s, years(&all)), (200, vec![json!(1984), json!(2021), Value::Null]), "{all}");
+    assert_eq!((&all[0]["item"], &all[0]["poster"], &all[1]["item"]), (&json!("f1"), &Value::Null, &Value::Null));
+    assert_eq!((&all[1]["ids"], &all[1]["poster"]), (&json!({"tmdb": 438631}), &json!("https://image.tmdb.org/t/p/w342/p.jpg")));
+    // O ano vem à frente, no campo dele ou junto do nome.
+    assert_eq!(years(&e.ask("search?q=Duna&year=2021").await.1)[0], 2021);
+    assert_eq!(years(&e.ask("search?q=Duna%202021").await.1)[0], 2021);
+    // Um idioma estranho não chega ao TMDB, e a mesma pergunta não é repetida.
+    e.ask("search?q=Duna&language=x%26y%3D1").await;
+    let asked: Vec<Value> = e.made.lock().unwrap().iter().filter(|m| m["asked"].is_string()).cloned().collect();
+    assert_eq!(asked, [json!({"asked": "Duna", "in": "pt-BR"}), json!({"asked": "Duna 2021", "in": "pt-BR"})]);
+    assert_eq!(e.ask("search?q=%20").await, (200, json!([])));
+    assert_eq!(e.ask("search?q=Dark").await.1[0]["title"], "Dark", "o título exato vem antes do mais popular");
+
+    let (s, dark) = e.ask("titles/series/70523").await;
+    assert_eq!((s, &dark["item"], &dark["ids"]), (200, &json!("5e"), &json!({"tmdb": 70523, "tvdb": 334824})), "{dark}");
+    assert_eq!((&dark["seasons"][0]["have"], &dark["seasons"][1]["have"], &dark["seasons"][1]["episodes"]), (&json!([]), &json!([1, 2]), &json!(10)));
+    assert_eq!(e.ask("titles/movie/9").await.0, 404);
+    let r = e.http.get(format!("{}/autoflix/search?q=Duna", e.api)).header("Authorization", "comum").send().await.unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn a_server_without_the_key_says_so() {
+    let e = env(true, 0).await;
+    for (token, code) in [(None, 503), (Some("outra.chave".to_string()), 502)] {
+        let (app, _) = build(Config { tmdb_token: token, data: e.dir.path().join("outra"), ..e.queue.cfg.clone() }).unwrap();
+        let r = e.http.get(format!("{}/autoflix/search?q=Duna", serve(app).await)).header("Authorization", "admin").send().await.unwrap();
+        assert_eq!(r.status().as_u16(), code);
+        assert!(r.json::<Value>().await.unwrap()["error"].as_str().unwrap().contains("chave"));
+    }
+}
+
+#[tokio::test]
+async fn a_new_title_says_who_it_is_and_an_old_one_is_left_alone() {
+    let e = env(true, 0).await;
+    let send = async |media: Value, ids: Value| {
+        let (s, v) = e.call("POST", "", "admin", Some(json!({"url": format!("{}/filme.mkv", e.files), "media": media, "ids": ids}))).await;
+        assert_eq!(s, 201, "{v}");
+        e.wait(v["id"].as_str().unwrap(), "done").await
+    };
+    let episode = |title: &str, n: u8| json!({"type": "episode", "title": title, "year": 2017, "season": 1, "episode": n});
+    let read = |p: &str| std::fs::read_to_string(e.lib(p));
+    send(film("Duna"), json!({"tmdb": 438631})).await;
+    let note = read("movies/Duna (2026)/movie.nfo").unwrap();
+    assert!(note.contains(r#"<movie>"#) && note.contains(r#"<uniqueid type="tmdb" default="true">438631</uniqueid>"#), "{note}");
+    send(episode("Dark", 1), json!({"tmdb": 70523, "tvdb": 334824})).await;
+    let note = read("series/Dark (2017)/tvshow.nfo").unwrap();
+    assert!(note.contains(r#"<tvshow>"#) && note.contains(r#"<uniqueid type="tvdb">334824</uniqueid>"#), "{note}");
+    // Outro episódio, mesmo com outro ID, não troca quem a série é.
+    send(episode("Dark", 2), json!({"tmdb": 1})).await;
+    assert_eq!(read("series/Dark (2017)/tvshow.nfo").unwrap(), note);
+    e.stock("series/Velha (2017)/Season 01/Velha S01E01.mkv");
+    send(episode("Velha", 2), json!({"tmdb": 2})).await;
+    assert!(read("series/Velha (2017)/tvshow.nfo").is_err());
+    // A série das cópias recebe o mesmo.
+    e.stock("series-720p/Dark (2017)/Season 01/Dark S01E01.mp4");
+    e.queue.identify("series-720p/Dark (2017)/Season 01/Dark S01E01.mp4".as_ref(), tmdb::Who::SameAs("series/Dark (2017)/Season 01/Dark S01E01.mkv".into())).await;
+    assert_eq!(read("series-720p/Dark (2017)/tvshow.nfo").unwrap(), note);
+    send(film("Sem busca"), Value::Null).await;
+    assert!(read("movies/Sem busca (2026)/movie.nfo").is_err());
+}
+
+/// Como o Jellyfin de verdade: um pedido no meio de uma varredura a cancela e se perde.
+#[tokio::test]
+async fn a_scan_is_never_asked_during_another() {
+    #[derive(Default)]
+    struct Fake { until: Option<std::time::Instant>, scans: usize, cancelled: usize }
+    let fake = Arc::new(std::sync::Mutex::new(Fake::default()));
+    let on = |f: &Fake| f.until.is_some_and(|t| t > std::time::Instant::now());
+    let (a, b) = (fake.clone(), fake.clone());
+    let base = serve(Router::new()
+        .route("/Library/Refresh", post(move || async move {
+            let mut f = a.lock().unwrap();
+            if on(&f) { f.cancelled += 1; f.until = None; } else { f.scans += 1; f.until = Some(std::time::Instant::now() + Duration::from_millis(300)); }
+            StatusCode::NO_CONTENT
+        }))
+        .route("/ScheduledTasks", get(move || async move { Json(json!([{"Key": "RefreshLibrary", "State": if on(&b.lock().unwrap()) { "Running" } else { "Idle" }}])) }))).await;
+    let jellyfin = Jellyfin { http: reqwest::Client::new(), base, key: Some("k".into()), library: "/media".into(), scans: Default::default() };
+    for _ in 0..4 { jellyfin.refresh().await.unwrap(); }
+    let seen = || { let f = fake.lock().unwrap(); (f.scans, f.cancelled) };
+    assert_eq!(seen(), (1, 0), "os outros esperam");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(seen(), (2, 0), "os três que esperavam viram um só");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    jellyfin.refresh().await.unwrap();
+    assert_eq!(seen(), (3, 0), "sem varredura em andamento, é na hora");
 }

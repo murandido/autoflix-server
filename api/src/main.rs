@@ -11,6 +11,7 @@ mod media;
 mod net;
 mod retag;
 mod subtitles;
+mod tmdb;
 mod uploads;
 mod versions;
 
@@ -46,6 +47,9 @@ pub struct Config {
     pub pc_wait: Duration,
     /// A biblioteca vem de outro lugar, como o Google Drive, e pode não estar montada.
     pub library_is_mount: bool,
+    /// Endereço e chave do TMDB; sem a chave, não há busca de títulos.
+    pub tmdb: String,
+    pub tmdb_token: Option<String>,
 }
 
 #[derive(Clone)]
@@ -63,7 +67,7 @@ impl From<anyhow::Error> for ApiError {
 }
 
 #[derive(Deserialize)]
-struct NewImport { url: String, media: Media, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool }
+struct NewImport { url: String, media: Media, #[serde(default)] ids: Option<tmdb::Ids>, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool }
 #[derive(Deserialize)]
 struct Link { url: String }
 
@@ -134,6 +138,12 @@ async fn last_backup(State(app): State<App>) -> Reply<Response> {
     Ok(Json(backup::last(&app.queue.cfg.data).await?).into_response())
 }
 async fn waiting_for_drive(State(app): State<App>) -> Response { Json(app.queue.waiting_for_drive().await).into_response() }
+async fn search(State(app): State<App>, Query(s): Query<tmdb::Search>) -> Reply<Response> {
+    Ok(Json(app.queue.search_titles(&s).await?).into_response())
+}
+async fn title(State(app): State<App>, Path((kind, id)): Path<(tmdb::TitleKind, u32)>, Query(at): Query<tmdb::In>) -> Reply<Response> {
+    Ok(Json(app.queue.title(kind, id, &at).await?).into_response())
+}
 async fn retag(State(app): State<App>, Json(r): Json<retag::Retag>) -> Reply<Response> {
     let (changed, item) = app.queue.retag(r).await?;
     Ok(Json(serde_json::json!({ "changed": changed, "item": item })).into_response())
@@ -184,7 +194,7 @@ fn router(app: App, allow_private: bool) -> Router {
         if !new.versions.is_empty() && app.queue.cfg.converter.is_none() {
             return Err(bad("este servidor não faz versões menores".into()));
         }
-        Ok::<_, ApiError>((StatusCode::CREATED, Json(app.queue.add(url, new.media, &new.versions, new.prefer_pc)?)))
+        Ok::<_, ApiError>((StatusCode::CREATED, Json(app.queue.add(url, new.media, new.ids, &new.versions, new.prefer_pc)?)))
     };
     // Quanto as versões menores ocupariam, antes de importar. Sem resposta para um link não é erro.
     let estimate = move |State(app): State<App>, Json(new): Json<Link>| async move {
@@ -217,6 +227,8 @@ fn router(app: App, allow_private: bool) -> Router {
     Router::new()
         .route("/autoflix/imports", get(|State(app): State<App>| async move { Json::<Vec<Job>>(app.queue.with_drive(app.queue.list()).await) }).post(create))
         .route("/autoflix/imports/{id}", get(one).delete(remove))
+        .route("/autoflix/search", get(search))
+        .route("/autoflix/titles/{kind}/{id}", get(title))
         .route("/autoflix/backup", get(last_backup))
         .route("/autoflix/drive", get(waiting_for_drive))
         .route("/autoflix/estimate", post(estimate))
@@ -242,7 +254,7 @@ fn router(app: App, allow_private: bool) -> Router {
 fn build(cfg: Config) -> Result<(Router, Arc<Queue>)> {
     let jellyfin = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(15)).build()?;
     let (base, allow_private) = (cfg.jellyfin.clone(), cfg.allow_private);
-    let service = Jellyfin { http: jellyfin.clone(), base: base.clone(), key: cfg.jellyfin_key.clone(), library: cfg.jellyfin_library.clone() };
+    let service = Jellyfin { http: jellyfin.clone(), base: base.clone(), key: cfg.jellyfin_key.clone(), library: cfg.jellyfin_library.clone(), scans: Default::default() };
     let queue = Queue::open(cfg, service)?;
     Ok((router(App { queue: queue.clone(), jellyfin, base }, allow_private), queue))
 }
@@ -295,6 +307,8 @@ async fn main() -> Result<()> {
         retry: Duration::from_secs(30),
         loan_ttl: Duration::from_secs(120),
         pc_wait: Duration::from_secs(30 * 60),
+        tmdb: var("TMDB_URL").unwrap_or("https://api.themoviedb.org".into()).trim_end_matches('/').into(),
+        tmdb_token: var("TMDB_TOKEN").map(|t| t.trim().into()),
         library_is_mount: var("LIBRARY_IS_MOUNT").as_deref() == Some("true"),
         min_free: var("MIN_FREE_GB").map_or(Ok(30), |v| v.parse::<u64>()).context("MIN_FREE_GB inválido")? << 30,
         max_staging: match var("MAX_STAGING_GB") {

@@ -210,6 +210,7 @@ impl Queue {
         let subtitles = self.copy_subtitles(job.path.as_deref().context("sem arquivo")?, &dest).await;
         // O arquivo já está salvo: falhar daqui para a frente só vira aviso.
         let told = async {
+            if let (Media::Episode { .. }, Some(original)) = (&job.media, &job.path) { self.identify(&dest, crate::tmdb::Who::SameAs(original.clone())).await; }
             if matches!(job.media, Media::Episode { .. }) { self.jellyfin.ensure_series_library(kind).await?; }
             self.jellyfin.refresh().await
         }.await;

@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{tmdb::{Ids, Tmdb, Who}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,9 @@ pub struct Job {
     #[serde(default)]
     pub upload: Option<String>,
     pub media: Media,
+    /// Quem é o título, quando foi escolhido na busca.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Ids>,
     pub status: Status,
     pub downloaded: u64,
     pub total: Option<u64>,
@@ -60,7 +63,7 @@ impl Job {
     pub fn new(media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         Ok(Self {
-            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, media, status: Status::Queued,
+            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, media, ids: None, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
             prefer_pc, source: None, drive: None,
@@ -100,6 +103,7 @@ pub struct Queue {
     http: reqwest::Client,
     pub converter: reqwest::Client,
     pub jellyfin: Jellyfin,
+    pub tmdb: Tmdb,
     /// Medir um link baixa um pedaço dele; poucos de cada vez.
     peeks: tokio::sync::Semaphore,
     pub loans: Mutex<HashMap<String, Loan>>,
@@ -135,7 +139,9 @@ impl Queue {
         }).collect();
         let http = crate::net::download_client(cfg.allow_private)?;
         let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
+        let tmdb = Tmdb::new(cfg.tmdb.clone(), cfg.tmdb_token.clone())?;
         let queue = Arc::new(Self {
+            tmdb,
             cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), told: Default::default(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
             loans: Default::default(), pc_seen: Default::default(),
@@ -157,8 +163,8 @@ impl Queue {
         Ok(queue)
     }
 
-    pub fn add(&self, url: Url, media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Job> {
-        let job = Job { url: Some(url), ..Job::new(media, versions, prefer_pc)? };
+    pub fn add(&self, url: Url, media: Media, ids: Option<Ids>, versions: &[Kind], prefer_pc: bool) -> Result<Job> {
+        let job = Job { url: Some(url), ids, ..Job::new(media, versions, prefer_pc)? };
         self.insert(&mut self.jobs.lock().unwrap(), vec![job.clone()])?;
         self.wake.notify_one();
         Ok(job)
@@ -341,6 +347,7 @@ impl Queue {
     pub async fn settle(&self, job: &Job, dest: &Path) -> Result<()> {
         // O arquivo já está salvo: se o aviso ao Jellyfin falhar, a importação continua valendo.
         let subtitles = self.shelve_subtitles(job, dest).await;
+        if let Some(ids) = &job.ids { self.identify(dest, Who::Ids(ids.clone())).await; }
         let warning = self.jellyfin.refresh().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}")).or(subtitles);
         tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
         self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.status = Status::Done; });

@@ -16,6 +16,8 @@ pub struct NewUpload {
     pub size: u64,
     pub media: Media,
     #[serde(default)]
+    pub ids: Option<crate::tmdb::Ids>,
+    #[serde(default)]
     pub versions: Vec<Kind>,
     #[serde(default)]
     pub prefer_pc: bool,
@@ -61,6 +63,7 @@ impl Queue {
         job.status = Status::Uploading;
         job.total = Some(new.size);
         job.upload = Some(ext);
+        job.ids = new.ids;
         self.insert(&mut jobs, vec![job.clone()])?;
         Ok(job)
     }
