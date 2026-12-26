@@ -1,9 +1,6 @@
 autoflix.emioitenta.com.br {
-	# O app do navegador fica na raiz. A interface original do Jellyfin continua em /web/.
-	@app path / /index.html /js/* /css/* /assets/* /locales/* /wasm/*
-	handle @app {
-		reverse_proxy autoflix-web:8080
-	}
+	# Rotas de projetos vizinhos, como o app do navegador. Cada um cuida do seu arquivo, no seu repositório.
+	import /etc/caddy/sites/autoflix.d/*.caddy
 	handle /autoflix/* {
 		reverse_proxy autoflix-api:8097
 	}

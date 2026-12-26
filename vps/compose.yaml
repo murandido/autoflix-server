@@ -1,7 +1,6 @@
 # O Autoflix na VPS, em /srv/apps/autoflix, com a biblioteca no Google Drive.
 # O Projerchestral publica as versões trocando a linha "image" das imagens do ghcr.io: por isso a
-# versão fica por extenso: a mesma na api e no converter, e outra, própria, na autoflix-web.
-# Passo a passo em vps/README.md.
+# versão fica por extenso, a mesma nas duas. Passo a passo em vps/README.md.
 name: autoflix
 
 x-logs: &logs
@@ -114,18 +113,6 @@ services:
     depends_on:
       rclone: { condition: service_healthy }
       autoflix-jellyfin: { condition: service_started }
-    restart: unless-stopped
-
-  # O app do navegador: só arquivos prontos, do repositório autoflix-web.
-  autoflix-web:
-    image: ghcr.io/murandido/autoflix-web:build-1-2dcb003
-    networks: [publicos]
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    cpus: 0.5
-    mem_limit: 128m
-    logging: *logs
     restart: unless-stopped
 
   # Sem internet e sem poder escrever na biblioteca.

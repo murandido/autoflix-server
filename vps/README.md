@@ -79,6 +79,7 @@ Os vídeos já estão no Drive e não entram. A autorização do Drive também n
 
 ## Bom saber
 
+- O app do navegador é outro projeto, com repositório e pasta próprios (`autoflix-web`). Daqui, ele só usa o domínio: as rotas dele ficam em `/srv/sites/autoflix.d`, que o `autoflix.caddy` inclui.
 - Um filme importado toca na hora, mas ainda leva alguns minutos para chegar ao Drive. O app mostra o andamento e avisa se passar de 2 horas. Até lá, a única cópia está em `drive/cache`: não apague essa pasta.
 - Mudar o `drive.sh` pede recriar o contêiner do rclone, e a biblioteca some por alguns segundos.
 - Os backups ficam na mesma conta do Google que os vídeos. Perder a conta é perder os dois.
