@@ -6,7 +6,7 @@
 
 services:
   rclone:
-    image: rclone/rclone:${RCLONE_VERSION:-1.75}
+    build: ./rclone
     entrypoint: ["/bin/sh", "/drive.sh"]
     command:
       - mount
@@ -28,8 +28,10 @@ services:
       - --buffer-size=16M
       - --dir-cache-time=168h
       - --poll-interval=1m
-      - --transfers=2
-      - --drive-chunk-size=64M
+      - --transfers=1
+      # Mudar o tamanho do pedaço muda o nome da pasta em drive/cache/vfs e vfsMeta, e o rclone deixa de
+      # ver o que falta enviar. Fica na memória, um por envio.
+      - --drive-chunk-size=256M
       - --log-level=INFO
     volumes:
       - ./drive.sh:/drive.sh:ro

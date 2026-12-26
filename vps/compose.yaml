@@ -11,7 +11,8 @@ services:
   # Monta o Drive em ./drive/mount (veja drive.sh). Montar exige muito poder sobre a máquina:
   # este contêiner não abre porta, não divide rede com ninguém e tem a versão fixa.
   rclone:
-    image: rclone/rclone:1.75.2
+    # O oficial com uma correção nossa: veja rclone/Dockerfile.
+    image: ghcr.io/murandido/autoflix-rclone:1.75.2-autoflix1
     entrypoint: ["/bin/sh", "/drive.sh"]
     command:
       - mount
@@ -31,8 +32,10 @@ services:
       - --buffer-size=16M
       - --dir-cache-time=168h
       - --poll-interval=1m
-      - --transfers=2
-      - --drive-chunk-size=64M
+      - --transfers=1
+      # Mudar o tamanho do pedaço muda o nome da pasta em drive/cache/vfs e vfsMeta, e o rclone deixa de
+      # ver o que falta enviar. Fica na memória, um por envio.
+      - --drive-chunk-size=256M
       - --log-level=INFO
     volumes:
       - ./drive.sh:/drive.sh:ro

@@ -1,0 +1,136 @@
+diff --git a/backend/drive/upload.go b/backend/drive/upload.go
+index 10b3ab5..22f10d5 100644
+--- a/backend/drive/upload.go
++++ b/backend/drive/upload.go
+@@ -19,6 +19,7 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"strconv"
++	"time"
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/fserrors"
+@@ -30,8 +31,13 @@ import (
+ const (
+ 	// statusResumeIncomplete is the code returned by the Google uploader when the transfer is not yet complete.
+ 	statusResumeIncomplete = 308
++	// maxRefusals is how many times in a row the same chunk can be refused with a 429.
++	maxRefusals = 30
+ )
+ 
++// refusalWait is the pause after the first refusal of a chunk. It grows up to 10 times.
++var refusalWait = 30 * time.Second
++
+ // resumableUpload is used by the generated APIs to provide resumable uploads.
+ // It is not used by developers directly.
+ type resumableUpload struct {
+@@ -196,7 +202,7 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+ 		}
+ 
+ 		// Transfer the chunk
+-		err = rx.f.pacer.Call(func() (bool, error) {
++		send := func() (bool, error) {
+ 			fs.Debugf(rx.remote, "Sending chunk %d length %d", start, reqSize)
+ 			StatusCode, err = rx.transferChunk(ctx, start, chunk, reqSize)
+ 			again, err := rx.f.shouldRetry(ctx, err)
+@@ -205,7 +211,21 @@ func (rx *resumableUpload) Upload(ctx context.Context) (*drive.File, error) {
+ 				err = nil
+ 			}
+ 			return again, err
+-		})
++		}
++		err = rx.f.pacer.Call(send)
++		// Google sometimes refuses a chunk with a 429 that is a web page rather than an
++		// API error. The session is still good, so wait and send the chunk again instead of
++		// starting the whole file over. Wait here so that the pacer doesn't hold up reads.
++		for refused := 1; err != nil && StatusCode == http.StatusTooManyRequests && refused <= maxRefusals; refused++ {
++			wait := refusalWait * time.Duration(min(refused, 10))
++			fs.Logf(rx.remote, "Google refused the chunk at %d (429), sending it again in %v (%d/%d)", start, wait, refused, maxRefusals)
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-time.After(wait):
++			}
++			err = rx.f.pacer.Call(send)
++		}
+ 		if err != nil {
+ 			return nil, err
+ 		}
+diff --git a/backend/drive/upload_refused_test.go b/backend/drive/upload_refused_test.go
+new file mode 100644
+index 0000000..984aacd
+--- /dev/null
++++ b/backend/drive/upload_refused_test.go
+@@ -0,0 +1,72 @@
++package drive
++
++import (
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	"math/rand"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	"github.com/rclone/rclone/fs"
++	"github.com/rclone/rclone/lib/pacer"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// uploadRefusing sends size bytes to a server that refuses chunks when told to.
++func uploadRefusing(t *testing.T, size, chunk int, refuse func(request int) bool) (sent, received []byte, requests int, err error) {
++	sent = make([]byte, size)
++	_, _ = rand.New(rand.NewSource(1)).Read(sent)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		requests++
++		body, _ := io.ReadAll(r.Body)
++		if refuse(requests) {
++			w.Header().Set("Content-Type", "text/html; charset=utf-8")
++			w.WriteHeader(http.StatusTooManyRequests)
++			_, _ = io.WriteString(w, "<html><title>Sorry...</title></html>")
++			return
++		}
++		var from, to, total int
++		_, scanErr := fmt.Sscanf(r.Header.Get("Content-Range"), "bytes %d-%d/%d", &from, &to, &total)
++		assert.NoError(t, scanErr)
++		assert.Equal(t, len(received), from, "chunk out of place")
++		received = append(received, body...)
++		if len(received) < total {
++			w.WriteHeader(statusResumeIncomplete)
++			return
++		}
++		_, _ = io.WriteString(w, `{"id":"done"}`)
++	}))
++	defer server.Close()
++	old := refusalWait
++	refusalWait = time.Millisecond
++	defer func() { refusalWait = old }()
++
++	ctx := context.Background()
++	f := &Fs{client: server.Client(), pacer: fs.NewPacer(ctx, pacer.NewGoogleDrive(pacer.MinSleep(time.Millisecond)))}
++	f.opt.ChunkSize = fs.SizeSuffix(chunk)
++	rx := &resumableUpload{f: f, remote: "film.mkv", URI: server.URL, Media: bytes.NewReader(sent), ContentLength: int64(size)}
++	info, err := rx.Upload(ctx)
++	if err == nil {
++		assert.Equal(t, "done", info.Id)
++	}
++	return sent, received, requests, err
++}
++
++func TestUploadRefusedChunkIsSentAgain(t *testing.T) {
++	// 10 chunks, the last one short. The 4th is refused 3 times and the last one once.
++	sent, received, requests, err := uploadRefusing(t, 9500, 1000, func(n int) bool { return n >= 4 && n <= 6 || n == 13 })
++	require.NoError(t, err)
++	assert.True(t, bytes.Equal(sent, received))
++	assert.Equal(t, 14, requests)
++}
++
++func TestUploadRefusedForeverGivesUp(t *testing.T) {
++	_, _, requests, err := uploadRefusing(t, 5000, 1000, func(n int) bool { return n > 2 })
++	require.Error(t, err)
++	assert.Equal(t, 2+1+maxRefusals, requests)
++}
