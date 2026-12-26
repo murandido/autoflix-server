@@ -5,6 +5,9 @@
 rw=/drive/rw/drive
 ro=/drive/ro/drive
 inner=/mnt
+# O que falta chegar ao Drive, ao lado da montagem, para a API contar ao app.
+report=/drive/rw/enviando.json
+socket=/tmp/rclone.sock
 
 unmount() { while umount -l "$1" 2>/dev/null; do :; done; }
 
@@ -15,7 +18,16 @@ mkdir -p $rw $ro
 # Sem a montagem, ninguém escreve aqui por engano.
 chmod 555 $rw $ro
 
-rclone "$@" $rw &
+ask() { rclone rc --unix-socket $socket "$1" 2>/dev/null; }
+
+report() {
+	queue=$(ask vfs/queue) && stats=$(ask core/stats) || return
+	printf '{"queue":%s,"stats":%s}' "$queue" "$stats" >$report.tmp && mv $report.tmp $report
+}
+
+rm -f $socket $report
+# O controle só atende dentro deste contêiner.
+rclone "$@" --rc --rc-addr unix://$socket $rw &
 pid=$!
 trap 'unmount $ro; kill -TERM $pid' TERM INT
 
@@ -30,10 +42,16 @@ while kill -0 $pid 2>/dev/null; do
 	sleep 1
 done
 
-# O sinal interrompe o primeiro "wait"; o segundo espera o rclone sair de fato.
-wait $pid
+while kill -0 $pid 2>/dev/null; do
+	report
+	# Em segundo plano, para um sinal ser atendido na hora.
+	sleep 5 &
+	wait $!
+done
+
 wait $pid
 code=$?
+rm -f $report
 unmount $ro
 unmount $rw
 exit $code

@@ -51,6 +51,9 @@ pub struct Job {
     /// O original, medido depois de chegar.
     #[serde(default)]
     pub source: Option<Probe>,
+    /// O que falta para chegar ao Drive; só na resposta, nunca em disco.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<crate::drive::Sending>,
 }
 
 impl Job {
@@ -60,7 +63,7 @@ impl Job {
             id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, media, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
-            prefer_pc, source: None,
+            prefer_pc, source: None, drive: None,
         })
     }
 }

@@ -969,3 +969,34 @@ async fn tells_when_backups_stop() {
     mark.set_modified(std::time::SystemTime::now() - Duration::from_secs(4 * 86400 + 60)).unwrap();
     assert_eq!(ask("admin").await.1, json!({"days": 4, "late": true}));
 }
+
+#[tokio::test]
+async fn says_what_has_not_reached_the_drive() {
+    let e = env(true, 0).await;
+    let id = e.import("filme.mkv", "Filme").await;
+    e.wait(&id, "done").await;
+    let file = "movies/Filme (2026)/Filme (2026).mkv";
+    let mut cfg = e.queue.cfg.clone();
+    cfg.library_is_mount = true;
+    let queue = Queue::open(cfg, Jellyfin { http: reqwest::Client::new(), base: e.files.clone(), key: None, library: "/media".into() }).unwrap();
+    let job = async || queue.with_drive(queue.list()).await.pop().unwrap();
+    assert_eq!(json!(job().await)["drive"], Value::Null);
+
+    let report = |transferring: Value| std::fs::write(e.dir.path().join("enviando.json"), json!({"queue": {"queue": [{"name": file, "tries": 1}]}, "stats": {"transferring": transferring}}).to_string()).unwrap();
+    report(json!([]));
+    assert_eq!(json!(job().await)["drive"], json!({"progress": null, "stuck": false}));
+    report(json!([{"name": file, "bytes": 1, "size": 4}]));
+    assert_eq!(json!(job().await)["drive"], json!({"progress": 0.25, "stuck": false}));
+    assert_eq!(json!(queue.waiting_for_drive().await), json!({"waiting": 1, "stuck": []}));
+
+    let ago = |s| std::time::SystemTime::now() - Duration::from_secs(s);
+    let touch = |p: std::path::PathBuf, t| std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    touch(e.dir.path().join("lib").join(file), ago(3 * 3600));
+    assert_eq!(json!(queue.waiting_for_drive().await), json!({"waiting": 1, "stuck": ["Filme (2026)"]}));
+    // Nada disso vai para o disco, e um relato velho não vale.
+    assert!(!std::fs::read_to_string(e.dir.path().join("data/jobs.json")).unwrap().contains("drive"));
+    touch(e.dir.path().join("enviando.json"), ago(120));
+    assert_eq!(json!(queue.waiting_for_drive().await)["waiting"], 0);
+    std::fs::write(e.dir.path().join("enviando.json"), r#"{"queue": {"queue": null}, "stats": {}}"#).unwrap();
+    assert_eq!(json!(job().await)["drive"], Value::Null);
+}

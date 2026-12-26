@@ -2,6 +2,7 @@ mod backup;
 mod carry;
 mod convert_queue;
 mod converter;
+mod drive;
 mod jellyfin;
 mod jobs;
 mod library;
@@ -132,6 +133,7 @@ async fn remove_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query
 async fn last_backup(State(app): State<App>) -> Reply<Response> {
     Ok(Json(backup::last(&app.queue.cfg.data).await?).into_response())
 }
+async fn waiting_for_drive(State(app): State<App>) -> Response { Json(app.queue.waiting_for_drive().await).into_response() }
 async fn retag(State(app): State<App>, Json(r): Json<retag::Retag>) -> Reply<Response> {
     let (changed, item) = app.queue.retag(r).await?;
     Ok(Json(serde_json::json!({ "changed": changed, "item": item })).into_response())
@@ -201,7 +203,10 @@ fn router(app: App, allow_private: bool) -> Router {
         })))
     };
     let missing = || ApiError(StatusCode::NOT_FOUND, "importação não encontrada".into());
-    let one = move |State(app): State<App>, Path(id): Path<String>| async move { app.queue.get(&id).map(Json).ok_or_else(missing) };
+    let one = move |State(app): State<App>, Path(id): Path<String>| async move {
+        let job = app.queue.get(&id).ok_or_else(missing)?;
+        app.queue.with_drive(vec![job]).await.pop().map(Json).ok_or_else(missing)
+    };
     let remove = move |State(app): State<App>, Path(id): Path<String>| async move {
         match app.queue.remove(&id)? {
             Removal::Cancelled | Removal::Removed => Ok(StatusCode::NO_CONTENT),
@@ -210,9 +215,10 @@ fn router(app: App, allow_private: bool) -> Router {
         }
     };
     Router::new()
-        .route("/autoflix/imports", get(|State(app): State<App>| async move { Json::<Vec<Job>>(app.queue.list()) }).post(create))
+        .route("/autoflix/imports", get(|State(app): State<App>| async move { Json::<Vec<Job>>(app.queue.with_drive(app.queue.list()).await) }).post(create))
         .route("/autoflix/imports/{id}", get(one).delete(remove))
         .route("/autoflix/backup", get(last_backup))
+        .route("/autoflix/drive", get(waiting_for_drive))
         .route("/autoflix/estimate", post(estimate))
         .route("/autoflix/library/estimate", post(estimate_copies))
         .route("/autoflix/library/copies", post(add_copies))

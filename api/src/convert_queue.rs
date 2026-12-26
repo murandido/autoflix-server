@@ -38,11 +38,13 @@ pub struct Version {
     /// Um PC não dá conta desta: fica para o servidor.
     #[serde(default)]
     pub server_only: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub drive: Option<crate::drive::Sending>,
 }
 
 impl Version {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, status: VersionStatus::Pending, progress: 0.0, estimate: None, size: None, note: None, crashes: 0, on_pc: false, pc_tries: 0, server_only: false }
+        Self { kind, status: VersionStatus::Pending, progress: 0.0, estimate: None, size: None, note: None, crashes: 0, on_pc: false, pc_tries: 0, server_only: false, drive: None }
     }
     pub fn restart(&mut self) {
         if !self.status.finished() { self.status = VersionStatus::Pending; self.progress = 0.0; self.on_pc = false; }

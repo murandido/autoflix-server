@@ -123,7 +123,7 @@ impl Queue {
             let created_at = now + added.len() as u64;
             added.push(Job {
                 id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, media: t.media, status: Status::Done, downloaded: t.size, total: Some(t.size),
-                error: None, path: Some(t.path), created_at, versions, prefer_pc: req.prefer_pc, source: None,
+                error: None, path: Some(t.path), created_at, versions, prefer_pc: req.prefer_pc, source: None, drive: None,
             });
         }
         let count = added.len();
