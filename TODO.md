@@ -14,6 +14,8 @@ Adiado em 2026-12-24: sem tela 4K/HDR para testar (a do notebook é 1080p SDR).
 - Oferecer ao CrustyFin a correção do crash da `libmpv`.
 
 ## Importação
+- Pedidos: quem não é administrador pede um título, e o administrador aceita.
+- Prowlarr, Sonarr e Radarr, junto com o torrent.
 - Torrent (qBittorrent atrás de gluetun), desligado até haver VPN com P2P.
 - Retomar downloads interrompidos em vez de recomeçar.
 

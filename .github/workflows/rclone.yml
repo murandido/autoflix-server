@@ -4,7 +4,7 @@ name: rclone
 # Dockerfile e no vps/compose.yaml. Fica fora de imagens.yml para não ser trocada a cada versão da API.
 on:
   push:
-    branches: [google-drive]
+    branches: [main]
     paths: ["rclone/**", ".github/workflows/rclone.yml"]
 
 permissions:

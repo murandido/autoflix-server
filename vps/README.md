@@ -83,7 +83,6 @@ Os vídeos já estão no Drive e não entram. A autorização do Drive também n
 - Um filme importado toca na hora, mas ainda leva alguns minutos para chegar ao Drive. O app mostra o andamento e avisa se passar de 2 horas. Até lá, a única cópia está em `drive/cache`: não apague essa pasta.
 - Mudar o `drive.sh` pede recriar o contêiner do rclone, e a biblioteca some por alguns segundos.
 - Os backups ficam na mesma conta do Google que os vídeos. Perder a conta é perder os dois.
-
 - O painel troca só as imagens. Mudanças no `compose.yaml` são copiadas à mão.
 - Voltar uma versão não desfaz o que mudou nos dados.
 - Se o Drive cair durante uma varredura do Jellyfin, nada some, mas o que era novo só aparece na varredura seguinte.

@@ -1,6 +1,8 @@
 [package]
 name = "autoflix-api"
 version = "0.1.0"
+license = "MIT"
+publish = false
 edition = "2024"
 
 [dependencies]

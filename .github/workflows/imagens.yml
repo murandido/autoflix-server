@@ -5,7 +5,7 @@ name: Imagens
 # uma só, e o painel tomaria a última imagem de qualquer uma pela mais nova.
 on:
   push:
-    branches: [google-drive]
+    branches: [main]
     paths: ["api/**", ".github/workflows/imagens.yml"]
   workflow_dispatch:
 
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   publicar:
     # Vale também para quando alguém roda à mão.
-    if: github.ref == 'refs/heads/google-drive'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 40
     steps:
