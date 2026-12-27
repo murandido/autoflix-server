@@ -14,7 +14,8 @@ clientes do Jellyfin também funcionam, sem a parte de importação.
 - **Guarda versões**: dublado, legendado e dual áudio, e cópias em 720p ou 1080p leve. A conversão roda no
   servidor com teto de processador e memória, ou emprestada a um PC com o aplicativo aberto.
 - **Procura e baixa torrents**, se você ligar, sempre por dentro de uma VPN e sem semear depois.
-- **Aceita legendas** em arquivo, junto com o vídeo ou depois.
+- **Aceita legendas** em arquivo, junto com o vídeo ou depois, e procura em português no OpenSubtitles.com e
+  no SubDL as que faltarem.
 - **Usa o Google Drive** como biblioteca, com cache local e aviso do que ainda não terminou de subir.
 - **Faz backup** diário e trancado do que não são vídeos (só na VPS).
 
@@ -51,7 +52,10 @@ docker compose up -d --build
 3. No painel do Jellyfin, crie uma chave de API e guarde em `JELLYFIN_API_KEY` no `.env`.
 4. Para a busca de títulos, guarde em `TMDB_TOKEN` o "Token de leitura da API", gratuito, do
    [TMDB](https://www.themoviedb.org/settings/api).
-5. Rode `docker compose up -d` de novo.
+5. Para as legendas automáticas, guarde em `OPENSUBTITLES_KEY` uma chave gratuita do
+   [OpenSubtitles.com](https://www.opensubtitles.com/consumers) e em `SUBDL_KEY` a do
+   [SubDL](https://subdl.com/panel/api). Uma das duas basta.
+6. Rode `docker compose up -d` de novo.
 
 O [`.env.example`](.env.example) explica cada opção, inclusive como ligar o Google Drive. Conclua o
 assistente antes de abrir o servidor para a internet: até lá, quem chegar primeiro vira administrador.

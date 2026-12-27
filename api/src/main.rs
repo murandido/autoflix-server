@@ -4,6 +4,7 @@ mod carry;
 mod convert_queue;
 mod converter;
 mod drive;
+mod finder;
 mod jellyfin;
 mod jobs;
 mod library;
@@ -52,6 +53,8 @@ pub struct Config {
     /// Endereço e chave do TMDB; sem a chave, não há busca de títulos.
     pub tmdb: String,
     pub tmdb_token: Option<String>,
+    /// De onde vêm as legendas que faltam.
+    pub subtitles: finder::Access,
     pub anilist: String,
     /// A lista que liga os animes do AniList aos do TMDB.
     pub anime_list: String,
@@ -146,6 +149,14 @@ async fn add_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(ta
 }
 async fn remove_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query(n): Query<Named>) -> Reply<StatusCode> {
     app.queue.remove_subtitle(&at.item, &at.file, &n.name).await.map(|()| StatusCode::NO_CONTENT)
+}
+async fn find_subtitles(State(app): State<App>, Query(at): Query<Beside>) -> Reply<Response> {
+    Ok(Json(app.queue.find_subtitles(&at.item, &at.file).await?).into_response())
+}
+#[derive(Deserialize)]
+struct Chosen { id: String }
+async fn take_subtitle(State(app): State<App>, Query(at): Query<Beside>, Json(c): Json<Chosen>) -> Reply<StatusCode> {
+    app.queue.take_subtitle(&at.item, &at.file, &c.id).await.map(|()| StatusCode::NO_CONTENT)
 }
 async fn last_backup(State(app): State<App>) -> Reply<Response> {
     Ok(Json(backup::last(&app.queue.cfg.data).await?).into_response())
@@ -282,6 +293,7 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/library/copies", post(add_copies))
         .route("/autoflix/library/audio", put(retag))
         .route("/autoflix/library/subtitles", get(list_subtitles).put(add_subtitle).delete(remove_subtitle).layer(DefaultBodyLimit::max(loans::CHUNK)))
+        .route("/autoflix/library/subtitles/found", get(find_subtitles).post(take_subtitle))
         .route("/autoflix/imports/{id}/subtitles", put(attach_subtitle).layer(DefaultBodyLimit::max(loans::CHUNK)))
         .route("/autoflix/uploads", post(start_upload))
         .route("/autoflix/uploads/{id}", get(uploaded).put(upload).layer(DefaultBodyLimit::max(loans::CHUNK)))
@@ -355,6 +367,14 @@ async fn main() -> Result<()> {
         loan_ttl: Duration::from_secs(120),
         pc_wait: Duration::from_secs(30 * 60),
         tmdb: var("TMDB_URL").unwrap_or("https://api.themoviedb.org".into()).trim_end_matches('/').into(),
+        subtitles: finder::Access {
+            opensubtitles: var("OPENSUBTITLES_URL").unwrap_or("https://api.opensubtitles.com/api/v1".into()),
+            opensubtitles_key: var("OPENSUBTITLES_KEY").map(|k| k.trim().into()),
+            opensubtitles_login: var("OPENSUBTITLES_USER").zip(var("OPENSUBTITLES_PASSWORD")),
+            subdl: var("SUBDL_URL").unwrap_or("https://api.subdl.com/api/v1".into()),
+            subdl_files: var("SUBDL_FILES_URL").unwrap_or("https://dl.subdl.com".into()),
+            subdl_key: var("SUBDL_KEY").map(|k| k.trim().into()),
+        },
         anilist: var("ANILIST_URL").unwrap_or("https://graphql.anilist.co".into()),
         anime_list: var("ANIME_LIST_URL").unwrap_or("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json".into()),
         tmdb_token: var("TMDB_TOKEN").map(|t| t.trim().into()),
@@ -376,6 +396,7 @@ async fn main() -> Result<()> {
     tokio::spawn(queue.clone().watch_loans());
     tokio::spawn(queue.clone().resume_carries());
     tokio::spawn(queue.clone().run_torrents());
+    tokio::spawn(queue.clone().run_lookups());
     tokio::spawn(queue.run());
     serve(app, var("LISTEN").unwrap_or("0.0.0.0:8097".into())).await
 }

@@ -34,6 +34,17 @@ impl Queue {
         Ok(self.items_behind(item).await?.iter().filter_map(|i| Some((media_of(i)?, self.originals(i).into_iter().map(|(p, _)| p).collect()))).filter(|(_, f): &(_, Vec<_>)| !f.is_empty()).collect())
     }
 
+    /// Que título é um arquivo do item, o número dele no TMDB e, num episódio, a série no Jellyfin.
+    pub async fn known_as(&self, item: &str, file: &Path) -> Result<Option<(Media, Option<u32>, Option<String>)>> {
+        let items = self.items_behind(item).await?;
+        let Some(i) = items.iter().find(|i| self.originals(i).iter().any(|(p, _)| p == file)) else { return Ok(None) };
+        Ok(media_of(i).map(|media| match media {
+            // O número de um episódio é outro, e não o da série.
+            Media::Episode { .. } => (media, None, i["SeriesId"].as_str().map(String::from)),
+            Media::Movie { .. } => (media, tmdb_of(i), None),
+        }))
+    }
+
     async fn items_behind(&self, item: &str) -> Result<Vec<Value>> {
         ensure!(!item.is_empty() && item.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "item inválido");
         let Some(item) = self.jellyfin.items(&[("ids", item)]).await?.into_iter().next() else { return Ok(vec![]) };
@@ -122,7 +133,7 @@ impl Queue {
             // A ordem dos episódios vale também na fila.
             let created_at = now + added.len() as u64;
             added.push(Job {
-                id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, ids: None, media: t.media, status: Status::Done, downloaded: t.size, total: Some(t.size),
+                id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, ids: None, release: None, lookup: None, media: t.media, status: Status::Done, downloaded: t.size, total: Some(t.size),
                 error: None, path: Some(t.path), created_at, versions, prefer_pc: req.prefer_pc, source: None, drive: None,
             });
         }
@@ -144,6 +155,8 @@ fn with_copies<T>(originals: Vec<(PathBuf, T)>) -> Vec<(PathBuf, T)> {
 pub fn owns_copies(files: &[PathBuf], file: &Path) -> bool {
     files.iter().find(|f| Audio::of(f) == Audio::of(file)).is_some_and(|f| f == file)
 }
+
+pub fn tmdb_of(item: &Value) -> Option<u32> { item["ProviderIds"]["Tmdb"].as_str()?.parse().ok() }
 
 fn media_of(item: &Value) -> Option<Media> {
     let text = |k: &str| item[k].as_str().map(String::from);

@@ -127,8 +127,9 @@ async fn env_with_torrents(allow_private: bool, min_free: u64, converter: Option
         data: dir.path().join("data"), min_free, max_staging, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
         loan_ttl, pc_wait, library_is_mount: false, tmdb: files.clone(), anilist: format!("{files}/graphql"), anime_list: format!("{files}/lista.json"), tmdb_token: Some("chave.de.teste".into()),
-        qbittorrent: None, prowlarr: None, torrent_poll: Duration::from_millis(20),
+        qbittorrent: None, prowlarr: None, torrent_poll: Duration::from_millis(20), subtitles: finder::Access::default(),
     };
+    let cfg = Config { subtitles: SITES.try_with(Clone::clone).unwrap_or_default(), ..cfg };
     let cfg = match swarm {
         Some(swarm) => {
             swarm.lock().unwrap().dir = cfg.data.join("staging/torrents");
@@ -141,6 +142,7 @@ async fn env_with_torrents(allow_private: bool, min_free: u64, converter: Option
     tokio::spawn(queue.clone().run_conversions());
     tokio::spawn(queue.clone().watch_loans());
     tokio::spawn(queue.clone().run_torrents());
+    tokio::spawn(queue.clone().run_lookups());
     tokio::spawn(queue.clone().run());
     Env { api: serve(app).await, files, dir, refreshed, http: reqwest::Client::new(), made, queue }
 }
@@ -237,7 +239,7 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false, qbittorrent: None, prowlarr: None, torrent_poll: Duration::ZERO };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false, qbittorrent: None, prowlarr: None, subtitles: Default::default(), torrent_poll: Duration::ZERO };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into(), scans: Default::default() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
     let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, None, &[], false).unwrap();
@@ -570,9 +572,9 @@ fn on_disk(lib: &std::path::Path) -> Vec<Value> {
 fn shelf(q: &std::collections::HashMap<String, String>) -> Vec<Value> {
     let source = |path: &str, size: u64| json!({"Path": path, "Size": size, "RunTimeTicks": 80_000_000, "Bitrate": 20_000_000,
         "MediaStreams": [{"Type": "Video", "Width": 1920, "Height": 1080, "VideoRange": "SDR"}, {"Type": "Audio"}]});
-    let film = |path: &str| json!({"Type": "Movie", "Name": "Velho", "ProductionYear": 1999, "MediaSources": [source("/media/movies/Velho (1999)/Velho (1999) - 720p.mp4", 9), source(path, 5)]});
-    let episode = |n: u64| json!({"Type": "Episode", "SeriesName": "Dark", "ParentIndexNumber": 1, "IndexNumber": n, "MediaSources": [source(&format!("/media/series/Dark/S01E0{n}.mkv"), 5)]});
-    let series = |id: &str, path: &str| json!({"Type": "Series", "Id": id, "Path": path});
+    let film = |path: &str| json!({"Type": "Movie", "Name": "Velho", "ProviderIds": {"Tmdb": "77"}, "ProductionYear": 1999, "MediaSources": [source("/media/movies/Velho (1999)/Velho (1999) - 720p.mp4", 9), source(path, 5)]});
+    let episode = |n: u64| json!({"Type": "Episode", "SeriesName": "Dark", "SeriesId": "5e", "ParentIndexNumber": 1, "IndexNumber": n, "MediaSources": [source(&format!("/media/series/Dark/S01E0{n}.mkv"), 5)]});
+    let series = |id: &str, path: &str| json!({"Type": "Series", "ProviderIds": {"Tmdb": "70523"}, "Id": id, "Path": path});
     match (q.get("ids").map(String::as_str), q.get("parentId").map(String::as_str)) {
         (Some("f1"), _) => vec![film("/media/movies/Velho (1999)/Velho (1999).mkv")],
         (Some("f2"), _) => vec![film("/media/movies/Velho (1999)/velho.1080p.mkv")],
@@ -664,7 +666,7 @@ async fn copies_never_leave_the_library_or_split_a_film_in_two() {
 async fn nothing_is_written_where_the_library_should_be_mounted() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
-        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true, qbittorrent: None, prowlarr: None, torrent_poll: Duration::ZERO };
+        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true, qbittorrent: None, prowlarr: None, subtitles: Default::default(), torrent_poll: Duration::ZERO };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let part = dir.path().join("a.part");
     std::fs::write(&part, "filme").unwrap();
@@ -780,7 +782,7 @@ async fn cancelling_an_upload_frees_its_place_for_the_next() {
 async fn an_upload_survives_a_server_restart() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
-        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false, qbittorrent: None, prowlarr: None, torrent_poll: Duration::ZERO };
+        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false, qbittorrent: None, prowlarr: None, subtitles: Default::default(), torrent_poll: Duration::ZERO };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into(), scans: Default::default() }).unwrap();
     let new = |title: &str, size: usize| uploads::NewUpload { ids: None, name: "a.mkv".into(), size: size as u64, media: serde_json::from_value(film(title)).unwrap(), versions: vec![], prefer_pc: false };
@@ -1417,4 +1419,194 @@ async fn a_torrent_without_room_says_it_is_waiting() {
     tokio::spawn(q.clone().run_torrents());
     until("esperar espaço", || q.get(&job.id).unwrap().status == jobs::Status::WaitingSpace).await;
     assert!(!swarm.lock().unwrap().running);
+}
+
+tokio::task_local! { /** Os sites de legenda do teste em curso. */ static SITES: finder::Access; }
+
+/// O que os sites de legenda têm e o que lhes foi pedido.
+#[derive(Default)]
+struct Sites { data: Vec<Value>, zip: Vec<u8>, subdl: Vec<Value>, texts: std::collections::HashMap<u64, String>, asked: Vec<String>, quota: usize, expired: bool }
+type Shared = Arc<std::sync::Mutex<Sites>>;
+
+async fn subtitle_sites(sites: Shared) -> finder::Access {
+    type Q = Query<std::collections::BTreeMap<String, String>>;
+    let app = Router::new()
+        .route("/os/subtitles", get(|State(s): State<Shared>, h: HeaderMap, req: Request| async move {
+            assert_eq!(h["api-key"], "chave-os");
+            let mut s = s.lock().unwrap();
+            s.asked.push(req.uri().query().unwrap().into());
+            Json(json!({"data": s.data.iter().map(|a| json!({"attributes": a})).collect::<Vec<_>>()}))
+        }))
+        .route("/os/login", post(|State(s): State<Shared>, Json(b): Json<Value>| async move {
+            assert_eq!(b, json!({"username": "eu", "password": "senha"}));
+            s.lock().unwrap().asked.push("login".into());
+            // Um endereço de fora não pode receber o token.
+            Json(json!({"token": "t", "base_url": "outro.com"}))
+        }))
+        .route("/os/download", post(|State(s): State<Shared>, h: HeaderMap, Json(b): Json<Value>| async move {
+            assert_eq!(h[AUTHORIZATION], "Bearer t");
+            let mut s = s.lock().unwrap();
+            if std::mem::take(&mut s.expired) { return StatusCode::UNAUTHORIZED.into_response(); }
+            if s.quota == 0 { return (StatusCode::NOT_ACCEPTABLE, Json(json!({"remaining": -1}))).into_response(); }
+            s.quota -= 1;
+            s.asked.push(format!("baixou {}", b["file_id"]));
+            Json(json!({"link": format!("http://{}/file/{}", h["host"].to_str().unwrap(), b["file_id"]), "remaining": s.quota})).into_response()
+        }))
+        .route("/file/{id}", get(|State(s): State<Shared>, Path(id): Path<u64>| async move { s.lock().unwrap().texts[&id].clone() }))
+        .route("/subdl/subtitles", get(|State(s): State<Shared>, Query(q): Q| async move {
+            assert_eq!((&*q["api_key"], &*q["languages"]), ("chave-subdl", "BR_PT"));
+            let mut s = s.lock().unwrap();
+            s.asked.push(format!("subdl {:?} {:?}", q.get("tmdb_id").or(q.get("film_name")), q.get("episode_number")));
+            Json(json!({"status": true, "subtitles": s.subdl}))
+        }))
+        .route("/subtitle/{name}", get(|State(s): State<Shared>, Path(name): Path<String>, h: HeaderMap| async move {
+            assert_eq!(h["x-api-key"], "chave-subdl");
+            assert_ne!(name, "8-8.zip", "o nome já dizia que era de outro episódio");
+            // Um zip sem nada dentro.
+            if name == "vazio.zip" { [b"PK\x05\x06".to_vec(), vec![0; 18]].concat() } else { s.lock().unwrap().zip.clone() }
+        }))
+        .with_state(sites);
+    let at = serve(app).await;
+    finder::Access { opensubtitles: format!("{at}/os"), opensubtitles_key: Some("chave-os".into()), opensubtitles_login: Some(("eu".into(), "senha".into())),
+        subdl: format!("{at}/subdl"), subdl_files: at, subdl_key: Some("chave-subdl".into()) }
+}
+
+fn offered(id: u64, release: &str, extra: Value) -> Value {
+    let mut a = json!({"release": release, "download_count": 10, "files": [{"file_id": id, "file_name": "x"}], "feature_details": {}});
+    a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    a
+}
+
+impl Env {
+    async fn import_known(&self, media: Value, tmdb: u32) -> String {
+        let (s, v) = self.call("POST", "", "admin", Some(json!({"url": format!("{}/filme.mkv", self.files), "media": media, "ids": {"tmdb": tmdb}}))).await;
+        assert_eq!(s, 201, "{v}");
+        v["id"].as_str().unwrap().into()
+    }
+    async fn wait_lookup(&self, id: &str) -> Value {
+        for _ in 0..250 {
+            let (_, v) = self.call("GET", &format!("/{id}"), "admin", None).await;
+            if v["status"] == "done" && v["lookup"] != "waiting" { return v["lookup"].clone(); }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("a busca não terminou");
+    }
+}
+
+/// Oito segundos de vídeo, como o conversor simulado mede.
+fn line(ends: &str) -> String { format!("1\n00:00:01,000 --> 00:00:0{ends},000\nOlá\n") }
+
+#[tokio::test]
+async fn an_import_without_portuguese_finds_its_subtitle() {
+    let sites = Shared::default();
+    let access = subtitle_sites(sites.clone()).await;
+    let (url, _) = fake_converter("ok").await;
+    let e = SITES.scope(access, env_with(true, 0, Some(url))).await;
+    {
+        let mut s = sites.lock().unwrap();
+        s.quota = 9;
+        s.expired = true;
+        s.data = vec![offered(1, "Por IA", json!({"ai_translated": true, "moviehash_match": true})), offered(2, "Outro", json!({"download_count": 999})),
+            offered(3, "Certa", json!({"moviehash_match": true})), offered(4, "Trechos", json!({"foreign_parts_only": true}))];
+        s.texts = [(2, line("7")), (3, line("6"))].into();
+    }
+    let id = e.import_known(film("A"), 42).await;
+    assert_eq!(e.wait_lookup(&id).await, "added");
+    assert_eq!(std::fs::read_to_string(e.lib("movies/A (2026)/A (2026).pt-BR.srt")).unwrap(), line("6"), "a do arquivo exato vem antes da mais baixada");
+    let asked = std::mem::take(&mut sites.lock().unwrap().asked);
+    let keys: Vec<_> = asked[0].split('&').map(|p| p.split('=').next().unwrap()).collect();
+    assert!(keys.is_sorted() && keys.contains(&"moviehash") && asked[0].contains("tmdb_id=42") && !keys.contains(&"query"), "{asked:?}");
+    assert_eq!(asked[1..], ["login", "login", "baixou 3"], "a sessão vencida entra de novo");
+
+    // Dublado não precisa; o que já veio com legenda também não.
+    let id = e.import_known(json!({"type": "movie", "title": "B", "year": 2026, "audio": "dubbed"}), 43).await;
+    assert_eq!(e.wait_lookup(&id).await, Value::Null);
+    assert!(sites.lock().unwrap().asked.is_empty());
+}
+
+#[tokio::test]
+async fn when_one_site_runs_out_the_other_helps() {
+    let sites = Shared::default();
+    let access = subtitle_sites(sites.clone()).await;
+    let e = SITES.scope(access, env(true, 0)).await;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(vec![]));
+    zip.start_file("Dark.S01E02.srt", zip::write::SimpleFileOptions::default()).unwrap();
+    std::io::Write::write_all(&mut zip, SRT.as_bytes()).unwrap();
+    {
+        let mut s = sites.lock().unwrap();
+        s.zip = zip.finish().unwrap().into_inner();
+        s.data = vec![offered(1, "Dark", json!({"feature_details": {"season_number": 1, "episode_number": 2}}))];
+        s.subdl = vec![json!({"url": "/subtitle/9-9.zip", "release_name": "Outro episódio", "season": 1, "episode": 7}),
+            json!({"url": "/subtitle/8-8.zip", "release_name": "Dark S01", "name": "Dark S01E06.zip", "season": 1, "full_season": true}), json!({"url": "/subtitle/vazio.zip", "release_name": "Dark S01", "season": 1, "full_season": true}), json!({"url": "/subtitle/1-2.zip", "release_name": "Dark S01", "season": 1, "episode": 0})];
+    }
+    let episode = |n: u16| json!({"type": "episode", "title": "Dark", "year": 2017, "season": 1, "episode": n});
+    let id = e.import_known(episode(2), 70523).await;
+    assert_eq!(e.wait_lookup(&id).await, "added");
+    let video = e.lib(e.queue.get(&id).unwrap().path.unwrap().to_str().unwrap());
+    assert_eq!(std::fs::read_to_string(video.with_extension("pt-BR.srt")).unwrap(), SRT);
+    assert!(sites.lock().unwrap().asked.iter().any(|a| a.contains("parent_tmdb_id=70523") && a.contains("episode_number=2")));
+
+    // O pacote não tem o episódio 3, e o limite continua valendo: fica para depois.
+    sites.lock().unwrap().subdl.clear();
+    sites.lock().unwrap().data = vec![offered(1, "Dark", json!({}))];
+    let id = e.import_known(episode(3), 70523).await;
+    assert_eq!(e.wait_lookup(&id).await, "limited");
+}
+
+#[tokio::test]
+async fn a_title_nobody_identified_only_takes_an_exact_match() {
+    let sites = Shared::default();
+    let access = subtitle_sites(sites.clone()).await;
+    let e = SITES.scope(access, env(true, 0)).await;
+    {
+        let mut s = sites.lock().unwrap();
+        s.quota = 9;
+        s.data = vec![offered(2, "Homônimo", json!({}))];
+    }
+    let (_, v) = e.call("POST", "", "admin", Some(json!({"url": format!("{}/filme.mkv", e.files), "media": film("C")}))).await;
+    assert_eq!(e.wait_lookup(v["id"].as_str().unwrap()).await, "missing");
+    assert!(!e.lib("movies/C (2026)/C (2026).pt-BR.srt").exists());
+    assert!(sites.lock().unwrap().asked.iter().all(|a| !a.starts_with("baixou")));
+}
+
+#[tokio::test]
+async fn another_subtitle_can_be_chosen_by_hand() {
+    let sites = Shared::default();
+    let access = subtitle_sites(sites.clone()).await;
+    let e = SITES.scope(access, env(true, 0)).await;
+    let file = "movies/Velho (1999)/Velho (1999).mkv";
+    for f in [file, "movies/Velho (1999)/Velho (1999) - 720p.mp4", "series/Dark/S01E01.mkv", "series/Dark/S01E02.mkv"] { e.stock(f); }
+    {
+        let mut s = sites.lock().unwrap();
+        s.quota = 1;
+        s.data = vec![offered(5, "Velho.BluRay", json!({"hearing_impaired": true}))];
+        s.subdl = vec![json!({"url": "/subtitle/1-2.zip?api_key=chave-subdl", "release_name": "Velho WEB"}), json!({"url": "https://outro.com/x.zip", "release_name": "Estranha"})];
+        s.texts = [(5, SRT.into())].into();
+    }
+    let at = [("item", "f1"), ("file", file)];
+    let (code, list) = e.subtitle("GET", "library/subtitles/found", &at, "").await;
+    assert_eq!(code, 200, "{list}");
+    assert_eq!(list, json!([{"id": "subdl:/subtitle/1-2.zip", "source": "SubDL", "release": "Velho WEB", "downloads": null, "exact": false, "sdh": false},
+        {"id": "os:5", "source": "OpenSubtitles", "release": "Velho.BluRay", "downloads": 10, "exact": false, "sdh": true}]));
+    assert!(sites.lock().unwrap().asked.iter().any(|a| a.contains("tmdb_id=77")));
+    let take = |id: &'static str| { let r = e.http.post(format!("{}/autoflix/library/subtitles/found", e.api)).query(&at).header("Authorization", "admin").json(&json!({"id": id})); async move { let r = r.send().await.unwrap(); (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null)) } };
+    assert_eq!(take("os:5").await.0, 204);
+    for v in ["", " - 720p"] { assert_eq!(std::fs::read_to_string(e.lib(&format!("movies/Velho (1999)/Velho (1999){v}.pt-BR.srt"))).unwrap(), SRT); }
+    let (code, why) = take("os:5").await;
+    assert!(code == 429 && why["error"].as_str().unwrap().contains("limite diário"), "{why}");
+    assert_eq!(take("subdl://outro.com/x").await.0, 502);
+
+    // Num episódio vale o número da série.
+    e.subtitle("GET", "library/subtitles/found", &[("item", "5e"), ("file", "series/Dark/S01E02.mkv")], "").await;
+    assert!(sites.lock().unwrap().asked.iter().any(|a| a.contains("parent_tmdb_id=70523") && a.contains("episode_number=2")));
+    assert_eq!(e.subtitle("GET", "library/subtitles/found", &[("item", "f1"), ("file", "../data/jobs.json")], "").await.0, 404);
+}
+
+#[tokio::test]
+async fn without_keys_nothing_is_looked_for() {
+    let e = env(true, 0).await;
+    let id = e.import("filme.mkv", "Teste").await;
+    assert_eq!(e.wait(&id, "done").await["lookup"], Value::Null);
+    e.stock("movies/Velho (1999)/Velho (1999).mkv");
+    assert_eq!(e.subtitle("GET", "library/subtitles/found", &[("item", "f1"), ("file", "movies/Velho (1999)/Velho (1999).mkv")], "").await.0, 503);
 }

@@ -15,7 +15,7 @@ Adiado em 2026-12-24: sem tela 4K/HDR para testar (a do notebook é 1080p SDR).
 
 ## Importação
 - Pedidos: quem não é administrador pede um título, e o administrador aceita.
-- Legendas automáticas, pela nossa API e sem o Bazarr (que depende do Sonarr e do Radarr): buscar no OpenSubtitles.com pelo código do arquivo e, sem isso, pelo TMDB com temporada e episódio; guardar pelo mesmo caminho do envio de legendas. Ao importar um arquivo sem português, e com um botão para escolher outra.
+- Legendas automáticas: numerar os animes como os sites de legenda, que seguem o IMDb e não o TMDB; Legendas.net como outra fonte, se faltar.
 - Seed só para sites privados, com meta por site, se um dia forem usados.
 - Sonarr e Radarr, só para escolher o que baixar; quem importa continua sendo a nossa API.
 - Retomar downloads interrompidos em vez de recomeçar.

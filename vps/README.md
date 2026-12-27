@@ -35,7 +35,7 @@ Nem o `.env`, nem o `vpn.env`, nem o `rclone.conf` entram no repositório.
 5. **Antes de ligar o domínio**, conclua o assistente do Jellyfin por um túnel (`ssh -L 8096:127.0.0.1:8096`). Até lá, qualquer um que abrisse o endereço viraria administrador.
 6. Cadastre as bibliotecas em `/media/drive/movies` e `/media/drive/series`.
 7. Em Rede, ponha o nome do contêiner do Caddy em "Proxies conhecidos". Sem isso, o Jellyfin vê todos os acessos com o mesmo IP.
-8. Crie uma chave de API, guarde em `JELLYFIN_API_KEY` no `.env` e rode `docker compose up -d --wait` de novo. Para a busca de títulos, faça o mesmo com `TMDB_TOKEN`. Os animes não pedem chave: usam o AniList e a lista [Fribb/anime-lists](https://github.com/Fribb/anime-lists), que a API baixa uma vez por semana.
+8. Crie uma chave de API, guarde em `JELLYFIN_API_KEY` no `.env` e rode `docker compose up -d --wait` de novo. Para a busca de títulos, faça o mesmo com `TMDB_TOKEN`; para as legendas automáticas, com `OPENSUBTITLES_KEY` e `SUBDL_KEY`. Os animes não pedem chave: usam o AniList e a lista [Fribb/anime-lists](https://github.com/Fribb/anime-lists), que a API baixa uma vez por semana.
 9. Copie `autoflix.caddy` para `/srv/sites`, valide e só então recarregue o Caddy, sem reiniciá-lo. Se a validação falhar, tire o arquivo na hora.
 
 ## Backup

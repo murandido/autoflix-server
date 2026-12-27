@@ -57,6 +57,11 @@ pub struct Probe {
     /// Índices das legendas em texto; as em imagem (PGS, DVD) não cabem num MP4.
     pub text_subtitles: Vec<u32>,
     pub image_subtitles: u32,
+    /// Os idiomas das faixas de áudio e das legendas completas, quando o arquivo diz.
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
     pub hdr: bool,
     pub dolby_vision_only: bool,
     pub interlaced: bool,

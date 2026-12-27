@@ -11,7 +11,7 @@ pub const FORGOTTEN: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Deserialize)]
 pub struct NewUpload {
-    /// O nome do arquivo no computador; daqui só sai a extensão.
+    /// O nome do arquivo no computador; dele saem a extensão e a pista de qual legenda combina.
     pub name: String,
     pub size: u64,
     pub media: Media,
@@ -64,6 +64,7 @@ impl Queue {
         job.total = Some(new.size);
         job.upload = Some(ext);
         job.ids = new.ids;
+        job.release = Some(new.name);
         self.insert(&mut jobs, vec![job.clone()])?;
         Ok(job)
     }

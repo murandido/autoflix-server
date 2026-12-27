@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{anime::Anime, tmdb::{Ids, Tmdb, Who}, torrents::{Prowlarr, Torrent, Torrents}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{anime::Anime, finder::{Finder, Lookup}, tmdb::{Ids, Tmdb, Who}, torrents::{Prowlarr, Torrent, Torrents}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,12 @@ pub struct Job {
     /// Quem é o título, quando foi escolhido na busca.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Ids>,
+    /// O nome do arquivo no computador de onde veio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// A busca automática de legenda, para o que chegou sem português.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup: Option<Lookup>,
     pub status: Status,
     pub downloaded: u64,
     pub total: Option<u64>,
@@ -69,7 +75,7 @@ impl Job {
     pub fn new(media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         Ok(Self {
-            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, media, ids: None, status: Status::Queued,
+            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, media, ids: None, release: None, lookup: None, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
             prefer_pc, source: None, drive: None,
@@ -104,6 +110,8 @@ pub struct Queue {
     pub jobs: Mutex<HashMap<String, Entry>>,
     wake: Notify,
     pub wake_conversions: Notify,
+    pub wake_lookups: Notify,
+    pub finder: Finder,
     /// Quantas vezes pediram para avisar o Jellyfin; só o último pedido avisa.
     pub told: std::sync::atomic::AtomicU64,
     pub http: reqwest::Client,
@@ -152,10 +160,11 @@ impl Queue {
         let anime = Arc::new(Anime::open(cfg.anilist.clone(), cfg.anime_list.clone(), cfg.data.clone())?);
         let torrents = cfg.qbittorrent.clone().map(|(url, key)| Torrents::new(url, key, &cfg.data, cfg.torrent_poll)).transpose()?;
         let prowlarr = cfg.prowlarr.clone().map(|(url, key)| Prowlarr::new(&url, key)).transpose()?;
+        let finder = Finder::new(cfg.subtitles.clone(), cfg.allow_private)?;
         let queue = Arc::new(Self {
             torrents, prowlarr,
             tmdb, anime,
-            cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), told: Default::default(),
+            cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), wake_lookups: Notify::new(), finder, told: Default::default(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
             loans: Default::default(), pc_seen: Default::default(),
         });
@@ -364,7 +373,9 @@ impl Queue {
         if let Some(ids) = &job.ids { self.identify(dest, Who::Ids(ids.clone())).await; }
         let warning = self.jellyfin.refresh().await.err().map(|e| format!("salvo, mas o Jellyfin não foi avisado: {e:#}")).or(subtitles);
         tracing::info!(id = job.id, path = %dest.display(), "importação concluída");
-        self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.status = Status::Done; });
+        let lookup = self.lookup_for(job, dest);
+        self.update(&job.id, true, |j| { j.path = Some(dest.into()); j.error = warning; j.lookup = lookup; j.status = Status::Done; });
+        self.wake_lookups.notify_one();
         Ok(())
     }
 

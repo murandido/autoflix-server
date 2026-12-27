@@ -173,7 +173,15 @@ fn read_probe(v: &serde_json::Value) -> Result<Probe> {
     let duration = number(&v["format"]["duration"]).filter(|d| *d > 0.0).context("sem duração")?;
     let fps = video["avg_frame_rate"].as_str().and_then(|r| r.split_once('/'))
         .and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).filter(|f| f.is_finite()).unwrap_or(0.0);
+    let tag = |s: &serde_json::Value, k: &str| s["tags"][k].as_str().unwrap_or_default().to_lowercase();
+    let language = |s: &serde_json::Value| {
+        let european = ["portugal", "europ", "ibér", "iber"].iter().any(|w| tag(s, "title").contains(w));
+        match tag(s, "language") { l if l == "por" && european => "pt-pt".into(), l if l.is_empty() => "und".into(), l => l }
+    };
+    let whole = |s: &&serde_json::Value| s["disposition"]["forced"] != 1 && !["forced", "forçad", "forcad"].iter().any(|w| tag(s, "title").contains(w));
     Ok(Probe {
+        audio_languages: of("audio").map(language).collect(),
+        subtitle_languages: of("subtitle").filter(whole).map(language).collect(),
         duration, fps,
         width: video["width"].as_u64().context("sem largura")? as u32,
         height: video["height"].as_u64().context("sem altura")? as u32,
@@ -204,13 +212,13 @@ mod tests {
                 {"index": 0, "codec_type": "video", "width": 600, "height": 900, "disposition": {"attached_pic": 1}},
                 {"index": 1, "codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuv420p10le", "duration": "60.4", "width": 3840, "height": 1600, "color_transfer": "smpte2084", "avg_frame_rate": "24/1", "field_order": "progressive",
                  "side_data_list": [{"dv_profile": 8}]},
-                {"index": 2, "codec_type": "audio"}, {"index": 3, "codec_type": "audio"},
-                {"index": 4, "codec_type": "subtitle", "codec_name": "subrip"},
-                {"index": 5, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle"},
+                {"index": 2, "codec_type": "audio", "tags": {"language": "eng"}}, {"index": 3, "codec_type": "audio"},
+                {"index": 4, "codec_type": "subtitle", "codec_name": "subrip", "disposition": {"forced": 1}, "tags": {"language": "por"}},
+                {"index": 5, "codec_type": "subtitle", "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "por", "title": "European"}},
             ]
         })).unwrap();
         assert_eq!(p, Probe { duration: 60.5, fps: 24.0, width: 3840, height: 1600, bitrate: Some(8_000_000), audio_tracks: 2,
-            text_subtitles: vec![4], image_subtitles: 1, hdr: true, dolby_vision_only: false, interlaced: false,
+            text_subtitles: vec![4], image_subtitles: 1, audio_languages: vec!["eng".into(), "und".into()], subtitle_languages: vec!["pt-pt".into()], hdr: true, dolby_vision_only: false, interlaced: false,
             codec: "hevc".into(), pixel_format: "yuv420p10le".into(), video_duration: Some(60.4) });
         assert!(read_probe(&json!({"format": {}, "streams": []})).is_err());
     }

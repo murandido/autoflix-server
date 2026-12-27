@@ -65,7 +65,7 @@ impl Tags {
 fn bad(why: &str) -> ApiError { ApiError(StatusCode::BAD_REQUEST, why.into()) }
 
 /// O texto em UTF-8, ou `None` se não é uma legenda.
-fn text(bytes: &[u8], tags: &Tags) -> Option<String> {
+pub fn text(bytes: &[u8], tags: &Tags) -> Option<String> {
     let encoding = match Encoding::for_bom(bytes) {
         Some((e, _)) => e,
         None if std::str::from_utf8(bytes).is_ok() => encoding_rs::UTF_8,
@@ -218,7 +218,18 @@ impl Queue {
         let name = tags.name()?;
         let text = text(bytes, tags).ok_or_else(|| bad("este arquivo não é uma legenda"))?;
         let videos = self.videos(item, file).await?;
-        blocking(move || videos.iter().try_for_each(|v| write_beside(v, &name, &text))).await?;
+        self.shelve_text(videos, name, text).await?;
+        Ok(())
+    }
+
+    /// Grava ao lado do primeiro vídeo e dos outros que existirem.
+    pub async fn write_subtitle(self: &Arc<Self>, videos: Vec<PathBuf>, tags: &Tags, text: &str) -> Result<()> {
+        let name = tags.name().map_err(|e| anyhow::anyhow!(e.1))?;
+        self.shelve_text(videos, name, text.into()).await
+    }
+
+    async fn shelve_text(self: &Arc<Self>, videos: Vec<PathBuf>, name: String, text: String) -> Result<()> {
+        blocking(move || videos.iter().filter(|v| v.exists()).try_for_each(|v| write_beside(v, &name, &text))).await?;
         self.clone().tell_jellyfin();
         Ok(())
     }
