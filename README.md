@@ -68,6 +68,10 @@ Opcional e desligado por padrão. O [Prowlarr](https://prowlarr.com) procura nos
    VPN_SERVICE_PROVIDER=protonvpn
    VPN_TYPE=wireguard
    WIREGUARD_PRIVATE_KEY=...
+   SERVER_COUNTRIES=Brazil
+   # Se o serviço redireciona portas, acha mais fontes. Se não, tire as duas linhas.
+   VPN_PORT_FORWARDING=on
+   PORT_FORWARD_ONLY=on
    ```
 
 2. No `.env`, preencha `QBITTORRENT_KEY` e `PROWLARR_KEY` e acrescente `compose.torrent.yaml` ao `COMPOSE_FILE`.

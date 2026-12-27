@@ -86,7 +86,7 @@ services:
     restart: unless-stopped
 
   autoflix-api:
-    image: ghcr.io/murandido/autoflix-api:build-10-82fe2fb
+    image: ghcr.io/murandido/autoflix-api:build-11-ec7281c
     user: "${PUID}:${PGID}"
     environment:
       JELLYFIN_URL: http://autoflix-jellyfin:8096
@@ -99,13 +99,17 @@ services:
       MIN_FREE_GB: "40"
       MAX_STAGING_GB: "40"
       CONVERTER_URL: http://converter:8098
+      QBITTORRENT_URL: http://gluetun:8080
+      QBITTORRENT_KEY: ${QBITTORRENT_KEY:?defina QBITTORRENT_KEY no .env}
+      PROWLARR_URL: http://prowlarr:9696
+      PROWLARR_KEY: ${PROWLARR_KEY:?defina PROWLARR_KEY no .env}
     volumes:
       - ./api-data:/data
       - type: bind
         source: ./drive/mount/rw
         target: /media
         bind: { propagation: rslave }
-    networks: [default, publicos, conversion]
+    networks: [default, publicos, conversion, torrent]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -118,7 +122,7 @@ services:
 
   # Sem internet e sem poder escrever na biblioteca.
   converter:
-    image: ghcr.io/murandido/autoflix-converter:build-10-82fe2fb
+    image: ghcr.io/murandido/autoflix-converter:build-11-ec7281c
     user: "${PUID}:${PGID}"
     environment:
       LIBRARY_PATH: /media/drive
@@ -143,8 +147,78 @@ services:
     depends_on: { rclone: { condition: service_healthy } }
     restart: unless-stopped
 
+  # A VPN. O qBittorrent usa a rede deste contêiner: se ela cair, ele fica sem internet, e nunca
+  # sai pelo endereço do servidor.
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.4
+    env_file: vpn.env
+    environment:
+      TZ: America/Sao_Paulo
+      # Só vale com VPN_PORT_FORWARDING=on no vpn.env: conta ao qBittorrent a porta que a VPN abriu.
+      QBITTORRENT_KEY: ${QBITTORRENT_KEY:?defina QBITTORRENT_KEY no .env}
+      VPN_PORT_FORWARDING_UP_COMMAND: >-
+        /bin/sh -c 'for i in $$(seq 60); do wget -qO- -T 5 --header "Authorization: Bearer $$QBITTORRENT_KEY"
+        --post-data "json={\"listen_port\":{{PORT}}}" http://127.0.0.1:8080/api/v2/app/setPreferences && exit; sleep 5; done'
+    volumes:
+      - ./torrent/gluetun:/gluetun
+    networks: [torrent]
+    devices: [/dev/net/tun]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, CHOWN, DAC_OVERRIDE, SETUID, SETGID, KILL]
+    mem_limit: 256m
+    logging: *logs
+    restart: unless-stopped
+
+  qbittorrent:
+    image: qbittorrentofficial/qbittorrent-nox:5.3.2-1
+    user: "${PUID}:${PGID}"
+    entrypoint: ["/bin/sh", "/qbittorrent.sh"]
+    environment:
+      TZ: America/Sao_Paulo
+      QBITTORRENT_KEY: ${QBITTORRENT_KEY}
+    volumes:
+      - ./qbittorrent.sh:/qbittorrent.sh:ro
+      - ./torrent/qbittorrent:/config
+      - ./api-data/staging/torrents:/downloads
+    network_mode: service:gluetun
+    # Quando a VPN é recriada, a rede dela é outra.
+    depends_on: { gluetun: { condition: service_healthy, restart: true } }
+    # Se a VPN reiniciar por conta própria, este contêiner fica preso na rede antiga, sem ninguém
+    # nela. Sair faz o Docker subi-lo de novo, na rede certa.
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9999 || kill 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 1
+      start_period: 20s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    cpu_shares: 128
+    mem_limit: 1g
+    stop_grace_period: 30s
+    logging: *logs
+    restart: unless-stopped
+
+  # Fora da VPN: só faz buscas. O painel, para cadastrar os sites, só abre de dentro da VPS.
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:3.2.1.5871-ls174
+    environment:
+      TZ: America/Sao_Paulo
+      PUID: ${PUID}
+      PGID: ${PGID}
+      PROWLARR__AUTH__APIKEY: ${PROWLARR_KEY}
+    volumes:
+      - ./torrent/prowlarr:/config
+    ports: ["127.0.0.1:9696:9696"]
+    networks: [torrent]
+    mem_limit: 512m
+    logging: *logs
+    restart: unless-stopped
+
 networks:
   drive:
+  torrent:
   conversion:
     internal: true
   # A rede do Caddy da VPS, dividida com outros projetos públicos.

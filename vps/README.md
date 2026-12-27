@@ -7,24 +7,25 @@ Roda em `/srv/apps/autoflix`, atrás do Caddy que a VPS já tem, com a bibliotec
 | Arquivo | De onde vem |
 |---|---|
 | `compose.yaml` | `vps/compose.yaml` |
-| `drive.sh` | `drive.sh` |
+| `drive.sh`, `qbittorrent.sh` | a raiz do repositório |
+| `vpn.env` | os dados da VPN, como em [Torrents](../README.md#torrents) |
 | `.env` | `vps/.env.example`, preenchido na VPS |
 | `drive/config/rclone.conf` | criado com `rclone config`, com acesso só aos arquivos do Autoflix |
 
-Nem o `.env` nem o `rclone.conf` entram no repositório.
+Nem o `.env`, nem o `vpn.env`, nem o `rclone.conf` entram no repositório.
 
 ## Primeira subida
 
 1. Crie as pastas de dados com o usuário de `PUID` antes de subir. Se o Docker as criar, elas ficam com o root:
 
    ```bash
-   mkdir -p drive/config drive/cache drive/mount jellyfin/config jellyfin/cache api-data/staging && chmod 700 drive/config
+   mkdir -p drive/config drive/cache drive/mount jellyfin/config jellyfin/cache api-data/staging/torrents torrent/gluetun torrent/qbittorrent torrent/prowlarr && chmod 700 drive/config
    ```
 
 2. Deixe o painel ler a configuração e trocar as imagens. Sem isso, a publicação para com "defina PGID no .env":
 
    ```bash
-   sudo chgrp projerchestral . compose.yaml .env && sudo chmod 2770 . && sudo chmod 660 compose.yaml && sudo chmod 640 .env
+   sudo chgrp projerchestral . compose.yaml .env vpn.env && sudo chmod 2770 . && sudo chmod 660 compose.yaml && sudo chmod 640 .env vpn.env
    ```
 
    Não use `-R`: as pastas de dados continuam só do usuário de `PUID`.
@@ -79,6 +80,7 @@ Os vídeos já estão no Drive e não entram. A autorização do Drive também n
 
 ## Bom saber
 
+- Os sites do Prowlarr são cadastrados por um túnel (`ssh -L 9696:127.0.0.1:9696`), em `http://localhost:9696`. Eles e o `vpn.env` não entram no backup.
 - O app do navegador é outro projeto, com repositório e pasta próprios (`autoflix-web`). Daqui, ele só usa o domínio: as rotas dele ficam em `/srv/sites/autoflix.d`, que o `autoflix.caddy` inclui.
 - Um filme importado toca na hora, mas ainda leva alguns minutos para chegar ao Drive. O app mostra o andamento e avisa se passar de 2 horas. Até lá, a única cópia está em `drive/cache`: não apague essa pasta.
 - Mudar o `drive.sh` pede recriar o contêiner do rclone, e a biblioteca some por alguns segundos.
