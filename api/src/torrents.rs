@@ -494,7 +494,7 @@ pub struct Release { id: String, title: String, size: u64, site: String, seeds: 
 
 const KEPT_FOR: Duration = Duration::from_secs(2 * 3600);
 /// Um site travado não pode segurar os outros.
-const SITE_LIMIT: Duration = Duration::from_secs(25);
+const SITE_LIMIT: Duration = Duration::from_secs(40);
 const MAX_QUERIES: usize = 6;
 const MAX_FOUND: usize = 200;
 

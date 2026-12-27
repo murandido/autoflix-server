@@ -210,15 +210,36 @@ services:
       PROWLARR__AUTH__APIKEY: ${PROWLARR_KEY}
     volumes:
       - ./torrent/prowlarr:/config
+      - ./dfindexer.yml:/config/Definitions/Custom/dfindexer.yml:ro
     ports: ["127.0.0.1:9696:9696"]
-    networks: [torrent]
+    networks: [torrent, dfindexer]
     mem_limit: 512m
+    logging: *logs
+    restart: unless-stopped
+
+  # Lê os sites públicos brasileiros, de dublados, para o Prowlarr. Programa de terceiros: fica numa
+  # rede à parte, sem nenhuma chave nem pasta nossa, e na versão que foi conferida.
+  dfindexer:
+    image: ghcr.io/dflexy/dfindexer@sha256:76126462d871ac573bc8a79a9910def5efbdecee6f6bdb94b9c1fded13eed8c1
+    environment:
+      TZ: America/Sao_Paulo
+      PORT: "7006"
+      LOG_LEVEL: "1"
+    networks: [dfindexer]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    cpu_shares: 128
+    mem_limit: 256m
     logging: *logs
     restart: unless-stopped
 
 networks:
   drive:
   torrent:
+  dfindexer:
   conversion:
     internal: true
   # A rede do Caddy da VPS, dividida com outros projetos públicos.

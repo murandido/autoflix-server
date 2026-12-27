@@ -8,6 +8,7 @@ Roda em `/srv/apps/autoflix`, atrás do Caddy que a VPS já tem, com a bibliotec
 |---|---|
 | `compose.yaml` | `vps/compose.yaml` |
 | `drive.sh`, `qbittorrent.sh` | a raiz do repositório |
+| `dfindexer.yml` | `vps/dfindexer.yml` |
 | `vpn.env` | os dados da VPN, como em [Torrents](../README.md#torrents) |
 | `.env` | `vps/.env.example`, preenchido na VPS |
 | `drive/config/rclone.conf` | criado com `rclone config`, com acesso só aos arquivos do Autoflix |
@@ -81,6 +82,7 @@ Os vídeos já estão no Drive e não entram. A autorização do Drive também n
 ## Bom saber
 
 - Os sites do Prowlarr são cadastrados por um túnel (`ssh -L 9696:127.0.0.1:9696`), em `http://localhost:9696`. Eles e o `vpn.env` não entram no backup.
+- Os sites brasileiros vêm do "DF Indexer", que o Prowlarr já lista. Cadastre-o uma vez para cada site (Starck, Rede e Tfilme) no campo Scraper. O Comando recusa o endereço da VPS.
 - O app do navegador é outro projeto, com repositório e pasta próprios (`autoflix-web`). Daqui, ele só usa o domínio: as rotas dele ficam em `/srv/sites/autoflix.d`, que o `autoflix.caddy` inclui.
 - Um filme importado toca na hora, mas ainda leva alguns minutos para chegar ao Drive. O app mostra o andamento e avisa se passar de 2 horas. Até lá, a única cópia está em `drive/cache`: não apague essa pasta.
 - Mudar o `drive.sh` pede recriar o contêiner do rclone, e a biblioteca some por alguns segundos.
