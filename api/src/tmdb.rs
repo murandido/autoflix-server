@@ -44,6 +44,8 @@ pub struct Details {
     extras: Vec<Extra>,
     /// O que já foi escolhido para os arquivos desta série.
     numbering: Option<Numbering>,
+    /// Como os sites de torrent costumam chamar o título, se for diferente dos outros nomes.
+    english_title: Option<String>,
 }
 #[derive(Serialize)]
 struct Special { number: u16, name: String, date: Option<String> }
@@ -200,6 +202,9 @@ impl Queue {
             Some(item) => self.episodes_of(item).await.unwrap_or_else(|e| { tracing::warn!("não vi os episódios da biblioteca: {e:#}"); vec![] }),
             None => vec![],
         };
+        // Sem ele, a busca de torrents ainda tem os outros nomes.
+        let english = if language(&at.language).starts_with("en") { None } else { self.tmdb.get(&path, &[("language", "en-US")]).await.ok() };
+        let english_title = english.and_then(|r| read(&r, kind)).map(|e| e.title).filter(|t| *t != found.title && *t != found.original_title);
         let running = counts_on(&r);
         let mut before = 0;
         let seasons: Vec<Season> = r["seasons"].as_array().into_iter().flatten().filter_map(|s| {
@@ -218,7 +223,7 @@ impl Queue {
         let specials = if seasons.iter().any(|s| s.number == 0 && s.episodes > 0) { self.specials(id, language(&at.language)).await } else { vec![] };
         let days: Vec<_> = specials.iter().filter_map(|s| Some((s.number, day_of(s.date.as_deref()?)?))).collect();
         let (parts, extras) = if anime { self.anime.parts(id, &spans, &days).await } else { Default::default() };
-        Ok(Details { found, seasons, anime, parts, specials, extras, numbering: self.anime.numbering(id).filter(|_| kind == TitleKind::Series) })
+        Ok(Details { english_title, found, seasons, anime, parts, specials, extras, numbering: self.anime.numbering(id).filter(|_| kind == TitleKind::Series) })
     }
 
     /// Sem eles, ainda dá para importar pelo número.

@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{anime::Anime, tmdb::{Ids, Tmdb, Who}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{anime::Anime, tmdb::{Ids, Tmdb, Who}, torrents::{Prowlarr, Torrent, Torrents}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -22,8 +22,6 @@ impl Status {
     pub fn finished(self) -> bool {
         matches!(self, Status::Done | Status::Failed | Status::Cancelled)
     }
-    /// Ocupa a máquina ou vai ocupar já. Esperar espaço não conta: as conversões podem seguir.
-    pub fn busy(self) -> bool { matches!(self, Status::Queued | Status::Downloading | Status::Processing) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,6 +33,9 @@ pub struct Job {
     /// A extensão do arquivo, quando ele vem de um computador e não de um link.
     #[serde(default)]
     pub upload: Option<String>,
+    /// O vídeo de um torrent, quando ele vem de um.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<Torrent>,
     pub media: Media,
     /// Quem é o título, quando foi escolhido na busca.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -60,10 +61,15 @@ pub struct Job {
 }
 
 impl Job {
+    /// Ocupa a máquina ou vai ocupar já. Esperar espaço não conta: as conversões podem seguir. Um
+    /// torrent também não, porque pode levar dias para achar quem tenha o arquivo.
+    pub fn busy(&self) -> bool {
+        self.status == Status::Processing || (self.torrent.is_none() && matches!(self.status, Status::Queued | Status::Downloading))
+    }
     pub fn new(media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         Ok(Self {
-            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, media, ids: None, status: Status::Queued,
+            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, media, ids: None, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
             prefer_pc, source: None, drive: None,
@@ -100,7 +106,9 @@ pub struct Queue {
     pub wake_conversions: Notify,
     /// Quantas vezes pediram para avisar o Jellyfin; só o último pedido avisa.
     pub told: std::sync::atomic::AtomicU64,
-    http: reqwest::Client,
+    pub http: reqwest::Client,
+    pub torrents: Option<Torrents>,
+    pub prowlarr: Option<Prowlarr>,
     pub converter: reqwest::Client,
     pub jellyfin: Jellyfin,
     pub tmdb: Tmdb,
@@ -142,7 +150,10 @@ impl Queue {
         let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         let tmdb = Tmdb::new(cfg.tmdb.clone(), cfg.tmdb_token.clone())?;
         let anime = Arc::new(Anime::open(cfg.anilist.clone(), cfg.anime_list.clone(), cfg.data.clone())?);
+        let torrents = cfg.qbittorrent.clone().map(|(url, key)| Torrents::new(url, key, &cfg.data, cfg.torrent_poll)).transpose()?;
+        let prowlarr = cfg.prowlarr.clone().map(|(url, key)| Prowlarr::new(&url, key)).transpose()?;
         let queue = Arc::new(Self {
+            torrents, prowlarr,
             tmdb, anime,
             cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), told: Default::default(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
@@ -212,6 +223,7 @@ impl Queue {
         };
         self.save(&jobs)?;
         self.wake_conversions.notify_one();
+        if let Some(t) = &self.torrents { t.wake.notify_one(); }
         Ok(done)
     }
 
@@ -241,7 +253,7 @@ impl Queue {
         loop {
             let next = {
                 let jobs = self.jobs.lock().unwrap();
-                jobs.values().filter(|e| e.job.status == Status::Queued)
+                jobs.values().filter(|e| e.job.status == Status::Queued && e.job.torrent.is_none())
                     .min_by_key(|e| e.job.created_at).map(|e| (e.job.clone(), e.cancel.clone()))
             };
             match next {
@@ -432,7 +444,9 @@ impl Queue {
     pub fn reserved(&self, jobs: &HashMap<String, Entry>, except: &str) -> u64 {
         jobs.values().map(|Entry { job, incoming, .. }| {
             let arriving = matches!(job.status, Status::Downloading | Status::Processing) || (job.status == Status::Uploading && incoming.is_some());
-            let own = arriving && job.id != except;
+            // Um vídeo já importado continua no disco enquanto o torrent dele não sai.
+            let held = job.status.finished() && job.torrent.as_ref().is_some_and(|t| t.held);
+            let own = (arriving || held) && job.id != except;
             let import = if own { job.total.unwrap_or(0).max(job.downloaded) } else { 0 };
             let versions = job.versions.iter().filter(|v| v.status == VersionStatus::Converting);
             versions.filter_map(|v| v.estimate).fold(import, u64::saturating_add)
@@ -457,7 +471,7 @@ impl Queue {
 }
 
 /// O erro de rede em palavras de quem colou o link; o detalhe técnico fica no log.
-fn describe(e: &reqwest::Error) -> String {
+pub fn describe(e: &reqwest::Error) -> String {
     let mut cause = std::error::Error::source(e);
     while let Some(c) = cause {
         let text = c.to_string();

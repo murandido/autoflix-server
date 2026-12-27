@@ -13,6 +13,7 @@ mod net;
 mod retag;
 mod subtitles;
 mod tmdb;
+mod torrents;
 mod uploads;
 mod versions;
 
@@ -54,6 +55,12 @@ pub struct Config {
     pub anilist: String,
     /// A lista que liga os animes do AniList aos do TMDB.
     pub anime_list: String,
+    /// Endereço e chave do qBittorrent; sem eles, nada de torrent.
+    pub qbittorrent: Option<(String, String)>,
+    /// Endereço e chave do Prowlarr, que procura os torrents.
+    pub prowlarr: Option<(String, String)>,
+    /// De quanto em quanto tempo ver como vão os torrents.
+    pub torrent_poll: Duration,
 }
 
 #[derive(Clone)]
@@ -71,9 +78,11 @@ impl From<anyhow::Error> for ApiError {
 }
 
 #[derive(Deserialize)]
-struct NewImport { url: String, media: Media, #[serde(default)] ids: Option<tmdb::Ids>, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool }
+struct NewImport { #[serde(default)] url: String, #[serde(default)] torrent: Option<torrents::Pick>, media: Media, #[serde(default)] ids: Option<tmdb::Ids>, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool }
 #[derive(Deserialize)]
 struct Link { url: String }
+#[derive(Deserialize)]
+struct Open { release: Option<String>, url: Option<String> }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -141,6 +150,17 @@ async fn remove_subtitle(State(app): State<App>, Query(at): Query<Beside>, Query
 async fn last_backup(State(app): State<App>) -> Reply<Response> {
     Ok(Json(backup::last(&app.queue.cfg.data).await?).into_response())
 }
+async fn torrents_here(State(app): State<App>) -> Response {
+    Json(serde_json::json!({ "enabled": app.queue.torrents.is_some(), "search": app.queue.torrents.is_some() && app.queue.prowlarr.is_some() })).into_response()
+}
+async fn open_torrent_file(State(app): State<App>, bytes: Bytes) -> Reply<Response> {
+    Ok(Json(serde_json::json!({ "id": app.queue.open_torrent(torrents::Source::File(bytes.to_vec())).await? })).into_response())
+}
+async fn opened_torrent(State(app): State<App>, Path(id): Path<String>) -> Reply<Response> { Ok(Json(app.queue.opened(&id).await?).into_response()) }
+async fn close_torrent(State(app): State<App>, Path(id): Path<String>) -> Reply<StatusCode> {
+    app.queue.close_torrent(&id).await.map(|()| StatusCode::NO_CONTENT)
+}
+async fn releases(State(app): State<App>, Json(w): Json<torrents::Wanted>) -> Reply<Response> { Ok(Json(app.queue.find_releases(w).await?).into_response()) }
 async fn waiting_for_drive(State(app): State<App>) -> Response { Json(app.queue.waiting_for_drive().await).into_response() }
 async fn search(State(app): State<App>, Query(s): Query<tmdb::Search>) -> Reply<Response> {
     Ok(Json(app.queue.search_titles(&s).await?).into_response())
@@ -188,20 +208,34 @@ async fn original(State(app): State<App>, Path(loan): Path<String>, req: Request
 fn router(app: App, allow_private: bool) -> Router {
     let bad = |e: String| ApiError(StatusCode::BAD_REQUEST, e);
     let link = move |text: &str| {
-        if text.trim_start().to_ascii_lowercase().starts_with("magnet:") {
-            return Err(bad("torrent está desligado neste servidor".into()));
-        }
+        if torrents::is_magnet(text) { return Err(bad("um torrent precisa ser aberto antes de importar".into())); }
         let url = Url::parse(text.trim()).map_err(|_| bad("link inválido".into()))?;
         net::check_url(&url, allow_private).map_err(bad)?;
         Ok(url)
     };
-    let create = move |State(app): State<App>, Json(new): Json<NewImport>| async move {
-        let url = link(&new.url)?;
+    let create = move |State(app): State<App>, Json(mut new): Json<NewImport>| async move {
+        let pick = new.torrent.take();
+        let url = if pick.is_none() { Some(link(&new.url)?) } else { None };
         new.media.validate().map_err(bad)?;
         if !new.versions.is_empty() && app.queue.cfg.converter.is_none() {
             return Err(bad("este servidor não faz versões menores".into()));
         }
-        Ok::<_, ApiError>((StatusCode::CREATED, Json(app.queue.add(url, new.media, new.ids, &new.versions, new.prefer_pc)?)))
+        let job = match (url, pick) {
+            (Some(url), _) => app.queue.add(url, new.media, new.ids, &new.versions, new.prefer_pc)?,
+            (None, Some(pick)) => app.queue.add_from_torrent(pick, new).await?,
+            (None, None) => return Err(bad("falta o link".into())),
+        };
+        Ok::<_, ApiError>((StatusCode::CREATED, Json(job)))
+    };
+    // De um resultado da busca, de um magnet ou do endereço de um .torrent.
+    let open = move |State(app): State<App>, Json(o): Json<Open>| async move {
+        let source = match (o.release, o.url) {
+            (Some(id), _) => app.queue.release_source(&id).await?,
+            (None, Some(url)) if torrents::is_magnet(&url) => torrents::Source::Magnet(url.trim().into()),
+            (None, Some(url)) => app.queue.fetch_torrent(link(&url)?).await?,
+            (None, None) => return Err(bad("falta o link".into())),
+        };
+        Ok::<_, ApiError>(Json(serde_json::json!({ "id": app.queue.open_torrent(source).await? })))
     };
     // Quanto as versões menores ocupariam, antes de importar. Sem resposta para um link não é erro.
     let estimate = move |State(app): State<App>, Json(new): Json<Link>| async move {
@@ -237,6 +271,10 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/search", get(search))
         .route("/autoflix/titles/{kind}/{id}", get(title))
         .route("/autoflix/titles/series/{id}/numbering", put(choose_numbering))
+        .route("/autoflix/releases", post(releases))
+        .route("/autoflix/torrents", get(torrents_here).post(open))
+        .route("/autoflix/torrents/file", post(open_torrent_file).layer(DefaultBodyLimit::max(torrents::MAX_FILE)))
+        .route("/autoflix/torrents/{id}", get(opened_torrent).delete(close_torrent))
         .route("/autoflix/backup", get(last_backup))
         .route("/autoflix/drive", get(waiting_for_drive))
         .route("/autoflix/estimate", post(estimate))
@@ -306,6 +344,7 @@ async fn main() -> Result<()> {
         let app = converter::Converter::new(library, data.join("staging"), bin, preset).router();
         return serve(app, var("LISTEN").unwrap_or("0.0.0.0:8098".into())).await;
     }
+    let service = |url: &str, key: &str| Some((var(url)?.trim_end_matches('/').to_string(), var(key)?));
     let cfg = Config {
         jellyfin: var("JELLYFIN_URL").context("defina JELLYFIN_URL")?.trim_end_matches('/').into(),
         jellyfin_key: var("JELLYFIN_API_KEY"),
@@ -319,6 +358,9 @@ async fn main() -> Result<()> {
         anilist: var("ANILIST_URL").unwrap_or("https://graphql.anilist.co".into()),
         anime_list: var("ANIME_LIST_URL").unwrap_or("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json".into()),
         tmdb_token: var("TMDB_TOKEN").map(|t| t.trim().into()),
+        qbittorrent: service("QBITTORRENT_URL", "QBITTORRENT_KEY"),
+        prowlarr: service("PROWLARR_URL", "PROWLARR_KEY"),
+        torrent_poll: Duration::from_secs(2),
         library_is_mount: var("LIBRARY_IS_MOUNT").as_deref() == Some("true"),
         min_free: var("MIN_FREE_GB").map_or(Ok(30), |v| v.parse::<u64>()).context("MIN_FREE_GB inválido")? << 30,
         max_staging: match var("MAX_STAGING_GB") {
@@ -333,6 +375,7 @@ async fn main() -> Result<()> {
     tokio::spawn(queue.clone().run_conversions());
     tokio::spawn(queue.clone().watch_loans());
     tokio::spawn(queue.clone().resume_carries());
+    tokio::spawn(queue.clone().run_torrents());
     tokio::spawn(queue.run());
     serve(app, var("LISTEN").unwrap_or("0.0.0.0:8097".into())).await
 }

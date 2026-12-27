@@ -3,3 +3,5 @@ jellyfin/
 media-teste/
 api-data/
 drive/
+torrent/
+vpn.env

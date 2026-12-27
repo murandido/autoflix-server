@@ -13,6 +13,7 @@ clientes do Jellyfin também funcionam, sem a parte de importação.
   cada arquivo vai para a temporada e o episódio certos.
 - **Guarda versões**: dublado, legendado e dual áudio, e cópias em 720p ou 1080p leve. A conversão roda no
   servidor com teto de processador e memória, ou emprestada a um PC com o aplicativo aberto.
+- **Procura e baixa torrents**, se você ligar, sempre por dentro de uma VPN e sem semear depois.
 - **Aceita legendas** em arquivo, junto com o vídeo ou depois.
 - **Usa o Google Drive** como biblioteca, com cache local e aviso do que ainda não terminou de subir.
 - **Faz backup** diário e trancado do que não são vídeos (só na VPS).
@@ -33,6 +34,7 @@ aplicativo ──> Caddy ──┬── /autoflix/* ──> api ──> convert
 | `vps/` | Compose, Caddy e backup da produção, com o [passo a passo](vps/README.md) |
 | `compose.yaml` | Tudo junto em uma máquina só |
 | `compose.drive.yaml`, `drive.sh` | A biblioteca no Google Drive, por cima do anterior |
+| `compose.torrent.yaml`, `qbittorrent.sh` | Torrents por dentro de uma VPN, também por cima |
 
 ## Rodar na sua máquina
 
@@ -53,6 +55,32 @@ docker compose up -d --build
 
 O [`.env.example`](.env.example) explica cada opção, inclusive como ligar o Google Drive. Conclua o
 assistente antes de abrir o servidor para a internet: até lá, quem chegar primeiro vira administrador.
+
+## Torrents
+
+Opcional e desligado por padrão. O [Prowlarr](https://prowlarr.com) procura nos sites que você cadastrar, e o qBittorrent baixa sempre por dentro de uma VPN ([Gluetun](https://github.com/qdm12/gluetun)): se ela cair, o download para, e nada sai pelo endereço do servidor. Ao terminar, o torrent é apagado, sem ficar semeando.
+
+É preciso um serviço de VPN que permita P2P.
+
+1. Crie o `vpn.env` com os dados do seu serviço, conforme a [página dele no Gluetun](https://github.com/qdm12/gluetun-wiki/tree/main/setup/providers), e proteja-o com `chmod 600 vpn.env`. Por exemplo:
+
+   ```sh
+   VPN_SERVICE_PROVIDER=protonvpn
+   VPN_TYPE=wireguard
+   WIREGUARD_PRIVATE_KEY=...
+   ```
+
+2. No `.env`, preencha `QBITTORRENT_KEY` e `PROWLARR_KEY` e acrescente `compose.torrent.yaml` ao `COMPOSE_FILE`.
+3. Crie as pastas com o seu usuário e suba tudo:
+
+   ```sh
+   mkdir -p api-data/staging/torrents torrent/gluetun torrent/qbittorrent torrent/prowlarr
+   docker compose up -d
+   ```
+
+4. Abra `http://localhost:9696` e cadastre os sites no Prowlarr. O painel só abre na própria máquina; de outra, use `ssh -L 9696:127.0.0.1:9696 servidor`.
+
+O botão "Buscar opções de download" aparece na tela Importar do app, que também aceita links magnet e arquivos `.torrent`. Baixe apenas o que você tem direito de baixar.
 
 ## Desenvolver
 

@@ -1,0 +1,76 @@
+# Torrents por cima do compose.yaml: o Prowlarr procura e o qBittorrent baixa, só pela VPN.
+# Ligue pelo COMPOSE_FILE do .env. Exige um serviço de VPN que permita P2P, descrito em vpn.env.
+services:
+  # A VPN. O qBittorrent usa a rede deste contêiner: se ela cair, ele fica sem internet, e nunca
+  # sai pelo endereço do servidor.
+  gluetun:
+    image: qmcgaw/gluetun:v3.41.4
+    env_file: vpn.env
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+    volumes:
+      - ./torrent/gluetun:/gluetun:z
+    networks: [torrent]
+    devices: [/dev/net/tun]
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, CHOWN, DAC_OVERRIDE, SETUID, SETGID, KILL]
+    mem_limit: 256m
+    restart: unless-stopped
+
+  qbittorrent:
+    image: qbittorrentofficial/qbittorrent-nox:5.3.2-1
+    user: "${PUID:-1000}:${PGID:-1000}"
+    entrypoint: ["/bin/sh", "/qbittorrent.sh"]
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+      QBITTORRENT_KEY: ${QBITTORRENT_KEY:?defina QBITTORRENT_KEY no .env}
+    volumes:
+      - ./qbittorrent.sh:/qbittorrent.sh:ro,z
+      - ./torrent/qbittorrent:/config:z
+      # O mesmo disco dos outros downloads, dentro do mesmo limite.
+      - ./api-data/staging/torrents:/downloads:z
+    network_mode: service:gluetun
+    # Quando a VPN é recriada, a rede dela é outra.
+    depends_on: { gluetun: { condition: service_healthy, restart: true } }
+    # Se a VPN reiniciar por conta própria, este contêiner fica preso na rede antiga, sem ninguém
+    # nela. Sair faz o Docker subi-lo de novo, na rede certa.
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 9999 || kill 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 1
+      start_period: 20s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    cpu_shares: 256
+    mem_limit: 1g
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Fora da VPN: só faz buscas, e continua respondendo se ela cair.
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:3.2.1.5871-ls174
+    environment:
+      TZ: ${TZ:-America/Sao_Paulo}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      PROWLARR__AUTH__APIKEY: ${PROWLARR_KEY:?defina PROWLARR_KEY no .env}
+    volumes:
+      - ./torrent/prowlarr:/config:z
+    # O painel, para cadastrar os sites, só abre nesta máquina.
+    ports: ["127.0.0.1:${PROWLARR_PORT:-9696}:9696"]
+    networks: [torrent]
+    mem_limit: 512m
+    restart: unless-stopped
+
+  api:
+    environment:
+      QBITTORRENT_URL: http://gluetun:8080
+      QBITTORRENT_KEY: ${QBITTORRENT_KEY}
+      PROWLARR_URL: http://prowlarr:9696
+      PROWLARR_KEY: ${PROWLARR_KEY}
+    networks: [torrent]
+
+networks:
+  torrent:

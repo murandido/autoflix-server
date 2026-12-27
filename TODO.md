@@ -15,8 +15,8 @@ Adiado em 2026-12-24: sem tela 4K/HDR para testar (a do notebook é 1080p SDR).
 
 ## Importação
 - Pedidos: quem não é administrador pede um título, e o administrador aceita.
-- Prowlarr, Sonarr e Radarr, junto com o torrent.
-- Torrent (qBittorrent atrás de gluetun), desligado até haver VPN com P2P.
+- Torrents: ligar na VPS quando houver VPN com P2P (falta conferir com um provedor de verdade e em ARM).
+- Sonarr e Radarr, só para escolher o que baixar; quem importa continua sendo a nossa API.
 - Retomar downloads interrompidos em vez de recomeçar.
 
 ## Versões menores (720p e 1080p leve)

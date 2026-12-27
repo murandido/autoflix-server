@@ -26,6 +26,10 @@ async fn env_for_pc(allow_private: bool, min_free: u64, converter: Option<String
 }
 
 async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String>, loan_ttl: Duration, pc_wait: Duration, max_staging: u64) -> Env {
+    env_with_torrents(allow_private, min_free, converter, loan_ttl, pc_wait, max_staging, None).await
+}
+
+async fn env_with_torrents(allow_private: bool, min_free: u64, converter: Option<String>, loan_ttl: Duration, pc_wait: Duration, max_staging: u64, swarm: Option<Swarm>) -> Env {
     let made = Made::default();
     let refreshed = Arc::new(AtomicUsize::new(0));
     let r = refreshed.clone();
@@ -123,10 +127,20 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
         data: dir.path().join("data"), min_free, max_staging, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
         loan_ttl, pc_wait, library_is_mount: false, tmdb: files.clone(), anilist: format!("{files}/graphql"), anime_list: format!("{files}/lista.json"), tmdb_token: Some("chave.de.teste".into()),
+        qbittorrent: None, prowlarr: None, torrent_poll: Duration::from_millis(20),
+    };
+    let cfg = match swarm {
+        Some(swarm) => {
+            swarm.lock().unwrap().dir = cfg.data.join("staging/torrents");
+            let at = serve(fake_torrents(swarm)).await;
+            Config { qbittorrent: Some((at.clone(), "k".into())), prowlarr: Some((at, "SEGREDO".into())), ..cfg }
+        }
+        None => cfg,
     };
     let (app, queue) = build(cfg).unwrap();
     tokio::spawn(queue.clone().run_conversions());
     tokio::spawn(queue.clone().watch_loans());
+    tokio::spawn(queue.clone().run_torrents());
     tokio::spawn(queue.clone().run());
     Env { api: serve(app).await, files, dir, refreshed, http: reqwest::Client::new(), made, queue }
 }
@@ -223,7 +237,7 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false, qbittorrent: None, prowlarr: None, torrent_poll: Duration::ZERO };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into(), scans: Default::default() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
     let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, None, &[], false).unwrap();
@@ -650,7 +664,7 @@ async fn copies_never_leave_the_library_or_split_a_film_in_two() {
 async fn nothing_is_written_where_the_library_should_be_mounted() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
-        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true };
+        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true, qbittorrent: None, prowlarr: None, torrent_poll: Duration::ZERO };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let part = dir.path().join("a.part");
     std::fs::write(&part, "filme").unwrap();
@@ -766,7 +780,7 @@ async fn cancelling_an_upload_frees_its_place_for_the_next() {
 async fn an_upload_survives_a_server_restart() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
-        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false };
+        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false, qbittorrent: None, prowlarr: None, torrent_poll: Duration::ZERO };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into(), scans: Default::default() }).unwrap();
     let new = |title: &str, size: usize| uploads::NewUpload { ids: None, name: "a.mkv".into(), size: size as u64, media: serde_json::from_value(film(title)).unwrap(), versions: vec![], prefer_pc: false };
@@ -1214,4 +1228,193 @@ async fn japanese_names_are_found_through_anilist() {
     assert_eq!(asked(), 3);
     assert_eq!(e.ask("search?q=Sombra%20OVA").await.1[0]["title"], "Frieren", "já perguntado");
     assert_eq!(e.ask("search?q=Sombra%20Especial").await.1[0]["title"], "Sombra", "sem o AniList, vale a série");
+}
+
+/// Um qBittorrent com um só torrent: uma temporada de quatro episódios e um texto.
+#[derive(Default)]
+struct Pretend { dir: PathBuf, here: bool, running: bool, dead: bool, /** Prioridade e progresso de cada arquivo. */ files: [(u8, f64); 5], added: usize, most_on_disk: usize, asked: Vec<String> }
+type Swarm = Arc<std::sync::Mutex<Pretend>>;
+const PACK: &str = "08ada5a7a6183aae1e09d831df6748d566095a10";
+const EPISODE: usize = 1000;
+
+fn in_pack(i: usize) -> String { if i == 4 { "Dark S01/leia.txt".into() } else { format!("Dark S01/Dark.S01E0{}.mkv", i + 1) } }
+
+fn fake_torrents(swarm: Swarm) -> Router {
+    type S = State<Swarm>;
+    let form = |b: &str| -> std::collections::HashMap<String, String> { url::form_urlencoded::parse(b.as_bytes()).into_owned().collect() };
+    Router::new()
+        .route("/api/v2/app/setPreferences", post(|State(s): S, b: String| async move { s.lock().unwrap().asked.push(b); }))
+        .route("/api/v2/torrents/add", post(|State(s): S, h: HeaderMap, b: Bytes| async move {
+            assert_eq!(h[AUTHORIZATION], "Bearer k");
+            let (mut s, b) = (s.lock().unwrap(), String::from_utf8_lossy(&b).into_owned());
+            assert!(b.contains("stopped") || b.contains("MetadataReceived"), "nada pode começar sozinho");
+            if s.here || b.contains("dlixo") { return StatusCode::CONFLICT.into_response(); }
+            (s.here, s.running, s.files, s.added) = (true, false, [(1, 0.0); 5], s.added + 1);
+            Json(json!({"added_torrent_ids": [PACK]})).into_response() }))
+        .route("/api/v2/torrents/parseMetadata", post(|b: Bytes| async move { Json(if String::from_utf8_lossy(&b).contains("dlixo") { json!([]) } else { json!([{"hash": PACK}]) }) }))
+        .route("/api/v2/torrents/info", get(|State(s): S| async move { let s = s.lock().unwrap(); Json(if s.here { json!([
+            {"hash": PACK, "name": "Dark S01", "has_metadata": true, "state": if s.running { "downloading" } else { "stoppedDL" }, "dlspeed": 0, "num_seeds": 3, "num_leechs": 1}]) } else { json!([]) }) }))
+        .route("/api/v2/torrents/files", get(|State(s): S| async move {
+            let mut s = s.lock().unwrap();
+            if s.running && !s.dead {
+                let dir = s.dir.clone();
+                for i in 0..5 { if s.files[i].0 > 0 {
+                    s.files[i].1 = (s.files[i].1 + 0.5).min(1.0);
+                    std::fs::create_dir_all(dir.join("Dark S01")).unwrap();
+                    std::fs::write(dir.join(in_pack(i)), vec![i as u8; EPISODE]).unwrap();
+                } }
+                s.most_on_disk = s.most_on_disk.max(std::fs::read_dir(dir.join("Dark S01")).map_or(0, |d| d.count()));
+            }
+            Json((0..5).map(|i| json!({"index": i, "name": in_pack(i), "size": EPISODE, "progress": s.files[i].1, "priority": s.files[i].0})).collect::<Vec<_>>()) }))
+        .route("/api/v2/torrents/filePrio", post(move |State(s): S, b: String| async move {
+            let f = form(&b);
+            for i in f["id"].split('|') { s.lock().unwrap().files[i.parse::<usize>().unwrap()].0 = f["priority"].parse().unwrap(); } }))
+        .route("/api/v2/torrents/start", post(|State(s): S| async move { let mut s = s.lock().unwrap(); assert!(s.files[4].0 == 0, "só o que foi escolhido"); s.running = true; }))
+        .route("/api/v2/torrents/stop", post(|State(s): S| async move { s.lock().unwrap().running = false; }))
+        .route("/api/v2/torrents/delete", post(|State(s): S| async move { let mut s = s.lock().unwrap(); (s.here, s.running) = (false, false); let _ = std::fs::remove_dir_all(s.dir.join("Dark S01")); }))
+        .route("/api/v2/torrents/export", get(|| async { "dpacote" }))
+        .route("/api/v1/indexer", get(|| async { Json(json!([{"id": 1, "name": "Site", "enable": true, "protocol": "torrent"}, {"id": 2, "name": "Quebrado", "enable": true, "protocol": "torrent"},
+            {"id": 3, "name": "Desligado", "enable": false, "protocol": "torrent"}, {"id": 4, "name": "Usenet", "enable": true, "protocol": "usenet"}])) }))
+        .route("/api/v1/search", get(|State(s): S, h: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            assert_eq!(h["x-api-key"], "SEGREDO");
+            if q["indexerIds"] != "1" { assert_eq!(q["indexerIds"], "2"); return StatusCode::INTERNAL_SERVER_ERROR.into_response(); }
+            s.lock().unwrap().asked.push(q["query"].clone());
+            let at = format!("http://{}/1/download?apikey=SEGREDO&link=", h["host"].to_str().unwrap());
+            Json(json!([
+                {"title": "Dark.S01.DUAL.1080p", "size": 9, "indexer": "Site", "protocol": "torrent", "seeders": 5, "leechers": 1, "downloadUrl": format!("{at}arquivo"), "publishDate": "2026-01-01T00:00:00Z"},
+                {"title": "Dark S01E01 720p", "size": 3, "indexer": "Site", "protocol": "torrent", "seeders": 90, "downloadUrl": format!("{at}magnet")},
+                {"title": "Outra Coisa S01E01", "size": 3, "indexer": "Site", "protocol": "torrent", "seeders": 900, "downloadUrl": format!("{at}arquivo")},
+                {"title": "Dark S01 na usenet", "size": 3, "indexer": "Site", "protocol": "usenet", "downloadUrl": format!("{at}arquivo")}])).into_response() }))
+        .route("/1/download", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            if q["link"] == "magnet" { (StatusCode::MOVED_PERMANENTLY, [("location", format!("magnet:?xt=urn:btih:{PACK}"))]).into_response() } else { "dpacote".into_response() } }))
+        .with_state(swarm)
+}
+
+async fn env_swarm(max_staging: u64, dead: bool) -> (Env, Swarm) {
+    let swarm: Swarm = Arc::new(std::sync::Mutex::new(Pretend { dead, ..Default::default() }));
+    let e = env_with_torrents(true, 0, None, Duration::from_secs(60), Duration::from_secs(60), max_staging, Some(swarm.clone())).await;
+    (e, swarm)
+}
+
+impl Env {
+    async fn torrent(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        let r = self.http.request(method.parse().unwrap(), format!("{}/autoflix/{path}", self.api)).header("Authorization", "admin").json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+    async fn pick(&self, file: usize, episode: u16) -> (u16, Value) {
+        self.torrent("POST", "imports", json!({"torrent": {"id": PACK, "file": file}, "media": {"type": "episode", "title": "Dark", "year": 2017, "season": 1, "episode": episode}})).await
+    }
+    fn episode(&self, n: u16) -> PathBuf { self.dir.path().join(format!("lib/series/Dark (2017)/Season 01/Dark S01E0{n}.mkv")) }
+}
+
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..250 { if done() { return; } tokio::time::sleep(Duration::from_millis(20)).await; }
+    panic!("nunca aconteceu: {what}");
+}
+
+#[tokio::test]
+async fn only_the_chosen_videos_of_a_torrent_are_downloaded() {
+    let (e, swarm) = env_swarm(u64::MAX, false).await;
+    assert_eq!(e.torrent("GET", "torrents", Value::Null).await.1, json!({"enabled": true, "search": true}));
+    let (code, v) = e.torrent("POST", "torrents", json!({"url": format!("magnet:?xt=urn:btih:{PACK}")})).await;
+    assert_eq!((code, v["id"].as_str()), (200, Some(PACK)));
+    // Abrir de novo leva ao mesmo.
+    assert_eq!(e.torrent("POST", "torrents", json!({"url": format!("magnet:?xt=urn:btih:{PACK}")})).await.1["id"], PACK);
+    let (_, v) = e.torrent("GET", &format!("torrents/{PACK}"), Value::Null).await;
+    assert_eq!((v["ready"].as_bool(), v["videos"].as_array().unwrap().len(), v["videos"][1]["file"].as_u64()), (Some(true), 4, Some(1)));
+    assert_eq!(e.pick(4, 1).await.0, 400, "o texto não é um vídeo");
+    let (code, a) = e.pick(0, 1).await;
+    assert_eq!(code, 201, "{a}");
+    assert_eq!(e.pick(0, 1).await.0, 409, "já está a caminho");
+    let b = e.pick(2, 3).await.1;
+    for j in [&a, &b] { e.wait(j["id"].as_str().unwrap(), "done").await; }
+    assert_eq!((std::fs::read(e.episode(1)).unwrap(), std::fs::read(e.episode(3)).unwrap()), (vec![0u8; EPISODE], vec![2u8; EPISODE]));
+    assert!(!e.episode(2).exists());
+    assert_eq!(e.pick(0, 1).await.0, 409, "já está na biblioteca");
+    until("o torrent sair do disco", || !swarm.lock().unwrap().here).await;
+    until("a cópia do .torrent sair também", || std::fs::read_dir(e.dir.path().join("data/torrents")).unwrap().count() == 0).await;
+    assert!(e.episode(1).exists(), "tirar o torrent não pode levar o que foi importado");
+    let s = swarm.lock().unwrap();
+    assert!(s.most_on_disk <= 2 && s.asked.iter().any(|a| a.contains("max_ratio")));
+}
+
+#[tokio::test]
+async fn a_season_larger_than_the_disk_comes_in_parts() {
+    let (e, swarm) = env_swarm(2 * EPISODE as u64, false).await;
+    e.torrent("POST", "torrents", json!({"url": format!("magnet:?xt=urn:btih:{PACK}")})).await;
+    let mut ids = vec![];
+    for i in 0..4 { ids.push(e.pick(i, i as u16 + 1).await.1["id"].as_str().unwrap().to_string()); }
+    for id in &ids { e.wait(id, "done").await; }
+    let s = swarm.lock().unwrap();
+    assert!(s.most_on_disk <= 2, "{} no disco", s.most_on_disk);
+    assert!(s.added >= 2, "o torrent sai e volta para abrir espaço");
+}
+
+#[tokio::test]
+async fn a_dead_torrent_holds_nobody_back() {
+    let (e, swarm) = env_swarm(u64::MAX, true).await;
+    e.torrent("POST", "torrents", json!({"url": format!("magnet:?xt=urn:btih:{PACK}")})).await;
+    let id = e.pick(0, 1).await.1["id"].as_str().unwrap().to_string();
+    let v = e.wait(&id, "downloading").await;
+    assert_eq!(v["torrent"]["file"], 0);
+    let film = e.import("filme.mkv", "Teste").await;
+    e.wait(&film, "done").await;
+    assert_eq!(e.torrent("DELETE", &format!("torrents/{PACK}"), Value::Null).await.0, 204);
+    assert!(swarm.lock().unwrap().here, "fechar a tela não cancela o que foi pedido");
+    until("começar", || swarm.lock().unwrap().running).await;
+    assert_eq!(e.call("DELETE", &format!("/{id}"), "admin", None).await.0, 204);
+    until("cancelar parar e apagar o torrent", || !swarm.lock().unwrap().here).await;
+    assert!(!e.episode(1).exists());
+}
+
+#[tokio::test]
+async fn a_search_hides_the_key_and_drops_what_was_not_asked() {
+    let (e, swarm) = env_swarm(u64::MAX, false).await;
+    let (code, v) = e.torrent("POST", "releases", json!({"queries": ["Dark S01E01", "Dark S01", " "], "series": true})).await;
+    assert_eq!((&v["silent"], &v["sites"]), (&json!(["Quebrado"]), &json!(2)), "um site fora do ar não esconde os outros");
+    let v = v["found"].clone();
+    let titles: Vec<&str> = v.as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect();
+    assert_eq!((code, titles), (200, vec!["Dark S01E01 720p", "Dark.S01.DUAL.1080p"]));
+    assert!(!v.to_string().contains("SEGREDO") && !v.to_string().contains("http"));
+    assert_eq!(swarm.lock().unwrap().asked.iter().filter(|a| a.starts_with("Dark")).count(), 2);
+    for r in v.as_array().unwrap() {
+        assert_eq!(e.torrent("POST", "torrents", json!({"release": r["id"]})).await, (200, json!({"id": PACK})));
+    }
+    assert_eq!(e.torrent("POST", "torrents", json!({"release": "velho"})).await.0, 404);
+    // Fechar sem importar nada não deixa rastro.
+    assert_eq!(e.torrent("DELETE", &format!("torrents/{PACK}"), Value::Null).await.0, 204);
+    assert!(!swarm.lock().unwrap().here);
+    assert_eq!(e.torrent("GET", &format!("torrents/{PACK}"), Value::Null).await.0, 404);
+}
+
+#[tokio::test]
+async fn bad_torrents_and_servers_without_them_say_so() {
+    let (e, _) = env_swarm(u64::MAX, false).await;
+    for url in ["magnet:?xt=nada".to_string(), format!("{}/filme.mkv", e.files)] { assert_eq!(e.torrent("POST", "torrents", json!({"url": url})).await.0, 400, "{url}"); }
+    let send = |body: &'static str| e.http.post(format!("{}/autoflix/torrents/file", e.api)).header("Authorization", "admin").body(body).send();
+    assert_eq!(send("dlixo").await.unwrap().status(), 400);
+    assert_eq!(send("dpacote").await.unwrap().status(), 200);
+    assert_eq!(e.torrent("GET", "torrents/..%2F..%2Fx", Value::Null).await.0, 404);
+    let off = env(true, 0).await;
+    assert_eq!(off.torrent("GET", "torrents", Value::Null).await.1, json!({"enabled": false, "search": false}));
+    assert_eq!(off.torrent("POST", "torrents", json!({"url": format!("magnet:?xt=urn:btih:{PACK}")})).await, (400, json!({"error": "torrent está desligado neste servidor"})));
+}
+
+#[tokio::test]
+async fn a_torrent_without_room_says_it_is_waiting() {
+    let swarm = Swarm::default();
+    let e = env_with_torrents(true, 0, None, Duration::from_secs(60), Duration::from_secs(60), u64::MAX, Some(swarm.clone())).await;
+    let mut full = e.queue.cfg.clone();
+    // O disco cabe o filme, mas não com a folga pedida: vale para o que já está livre, não para a capacidade.
+    let (free, capacity) = e.queue.space().unwrap();
+    full.min_free = free + (capacity - free) / 2;
+    let dir = tempfile::tempdir().unwrap();
+    full.data = dir.path().into();
+    let q = Queue::open(full, e.queue.jellyfin.clone()).unwrap();
+    let id = q.open_torrent(torrents::Source::File(b"dpacote".to_vec())).await.unwrap_or_else(|e| panic!("{}", e.1));
+    let new = serde_json::from_value(json!({"media": {"type": "movie", "title": "X"}})).unwrap();
+    let job = q.add_from_torrent(serde_json::from_value(json!({"id": id, "file": 0})).unwrap(), new).await.unwrap_or_else(|e| panic!("{}", e.1));
+    tokio::spawn(q.clone().run_torrents());
+    until("esperar espaço", || q.get(&job.id).unwrap().status == jobs::Status::WaitingSpace).await;
+    assert!(!swarm.lock().unwrap().running);
 }

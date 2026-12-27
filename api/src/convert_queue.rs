@@ -95,7 +95,7 @@ impl Queue {
         if let Some(e) = ready.iter().find(|e| e.job.versions.iter().any(|v| !v.status.finished() && v.estimate.is_none())) {
             return Some(Step::Plan(e.job.clone()));
         }
-        if jobs.values().any(|e| e.job.status.busy()) { return None; }
+        if jobs.values().any(|e| e.job.busy()) { return None; }
         // As prometidas a um PC esperam por ele, mas não para sempre.
         let seen = *self.pc_seen.lock().unwrap();
         ready.into_iter().find_map(|e| {
