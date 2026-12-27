@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{anime::Anime, finder::{Finder, Lookup}, tmdb::{Ids, Tmdb, Who}, torrents::{Prowlarr, Torrent, Torrents}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{anime::Anime, finder::{Finder, Lookup}, follow::Follows, tmdb::{Ids, Tmdb, Who}, torrents::{Prowlarr, Torrent, Torrents}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,9 @@ pub struct Job {
     /// A busca automática de legenda, para o que chegou sem português.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookup: Option<Lookup>,
+    /// O áudio que o vídeo precisa ter, quando ninguém conferiu a escolha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<crate::release::Voice>,
     pub status: Status,
     pub downloaded: u64,
     pub total: Option<u64>,
@@ -75,7 +78,7 @@ impl Job {
     pub fn new(media: Media, versions: &[Kind], prefer_pc: bool) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
         Ok(Self {
-            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, media, ids: None, release: None, lookup: None, status: Status::Queued,
+            id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, media, ids: None, release: None, lookup: None, voice: None, status: Status::Queued,
             downloaded: 0, total: None, error: None, path: None, created_at: now,
             versions: Kind::ALL.into_iter().filter(|k| versions.contains(k)).map(Version::new).collect(),
             prefer_pc, source: None, drive: None,
@@ -112,6 +115,7 @@ pub struct Queue {
     pub wake_conversions: Notify,
     pub wake_lookups: Notify,
     pub finder: Finder,
+    pub follows: Follows,
     /// Quantas vezes pediram para avisar o Jellyfin; só o último pedido avisa.
     pub told: std::sync::atomic::AtomicU64,
     pub http: reqwest::Client,
@@ -161,7 +165,9 @@ impl Queue {
         let torrents = cfg.qbittorrent.clone().map(|(url, key)| Torrents::new(url, key, &cfg.data, cfg.torrent_poll)).transpose()?;
         let prowlarr = cfg.prowlarr.clone().map(|(url, key)| Prowlarr::new(&url, key)).transpose()?;
         let finder = Finder::new(cfg.subtitles.clone(), cfg.allow_private)?;
+        let follows = Follows::open(&cfg.data)?;
         let queue = Arc::new(Self {
+            follows,
             torrents, prowlarr,
             tmdb, anime,
             cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), wake_lookups: Notify::new(), finder, told: Default::default(),
@@ -214,6 +220,7 @@ impl Queue {
     pub fn remove(&self, id: &str) -> Result<Removal> {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(e) = jobs.get_mut(id) else { return Ok(Removal::NotFound) };
+        let before = e.job.clone();
         let done = match e.job.status {
             Status::Processing => return Ok(Removal::Busy),
             Status::Done if e.job.versions.iter().any(|v| !v.status.finished()) => {
@@ -231,6 +238,7 @@ impl Queue {
             }
         };
         self.save(&jobs)?;
+        self.follows.removed(&before);
         self.wake_conversions.notify_one();
         if let Some(t) = &self.torrents { t.wake.notify_one(); }
         Ok(done)

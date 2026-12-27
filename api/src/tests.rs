@@ -84,6 +84,8 @@ async fn env_with_torrents(allow_private: bool, min_free: u64, converter: Option
             }})).into_response() }))
         .route("/3/tv/70523", get(|| async { Json(json!({"id": 70523, "name": "Dark", "first_air_date": "2017-12-01", "external_ids": {"tvdb_id": 334824},
             "seasons": [{"season_number": 0, "name": "Especiais", "episode_count": 1}, {"season_number": 1, "name": "Temporada 1", "episode_count": 10}]})) }))
+        .route("/3/tv/70523/season/1", get(|| async { Json(json!({"episodes": (1..=5).map(|n| json!({"episode_number": n, "name": format!("Parte {n}"), "runtime": 50,
+            "air_date": if n == 5 { "2999-01-01" } else { "2020-01-01" }})).collect::<Vec<_>>()})) }))
         // Frieren: o TMDB junta numa temporada as duas que foram lançadas.
         .route("/3/tv/209867", get(|| async { Json(json!({"id": 209867, "name": "Frieren", "original_name": "葬送のフリーレン", "first_air_date": "2023-09-29",
             "external_ids": {"tvdb_id": 424536}, "genres": [{"id": 16}], "origin_country": ["JP"], "last_episode_to_air": {"season_number": 1, "episode_number": 38},
@@ -127,7 +129,7 @@ async fn env_with_torrents(allow_private: bool, min_free: u64, converter: Option
         data: dir.path().join("data"), min_free, max_staging, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
         loan_ttl, pc_wait, library_is_mount: false, tmdb: files.clone(), anilist: format!("{files}/graphql"), anime_list: format!("{files}/lista.json"), tmdb_token: Some("chave.de.teste".into()),
-        qbittorrent: None, prowlarr: None, torrent_poll: Duration::from_millis(20), subtitles: finder::Access::default(),
+        qbittorrent: None, prowlarr: None, torrent_poll: Duration::from_millis(20), follow_every: Duration::from_millis(100), subtitles: finder::Access::default(),
     };
     let cfg = Config { subtitles: SITES.try_with(Clone::clone).unwrap_or_default(), ..cfg };
     let cfg = match swarm {
@@ -143,6 +145,7 @@ async fn env_with_torrents(allow_private: bool, min_free: u64, converter: Option
     tokio::spawn(queue.clone().watch_loans());
     tokio::spawn(queue.clone().run_torrents());
     tokio::spawn(queue.clone().run_lookups());
+    tokio::spawn(queue.clone().run_follows());
     tokio::spawn(queue.clone().run());
     Env { api: serve(app).await, files, dir, refreshed, http: reqwest::Client::new(), made, queue }
 }
@@ -239,7 +242,7 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false, qbittorrent: None, prowlarr: None, subtitles: Default::default(), torrent_poll: Duration::ZERO };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false, qbittorrent: None, prowlarr: None, subtitles: Default::default(), follow_every: Duration::ZERO, torrent_poll: Duration::ZERO };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into(), scans: Default::default() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
     let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, None, &[], false).unwrap();
@@ -666,7 +669,7 @@ async fn copies_never_leave_the_library_or_split_a_film_in_two() {
 async fn nothing_is_written_where_the_library_should_be_mounted() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
-        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true, qbittorrent: None, prowlarr: None, subtitles: Default::default(), torrent_poll: Duration::ZERO };
+        retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true, qbittorrent: None, prowlarr: None, subtitles: Default::default(), follow_every: Duration::ZERO, torrent_poll: Duration::ZERO };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let part = dir.path().join("a.part");
     std::fs::write(&part, "filme").unwrap();
@@ -782,7 +785,7 @@ async fn cancelling_an_upload_frees_its_place_for_the_next() {
 async fn an_upload_survives_a_server_restart() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
-        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false, qbittorrent: None, prowlarr: None, subtitles: Default::default(), torrent_poll: Duration::ZERO };
+        allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false, qbittorrent: None, prowlarr: None, subtitles: Default::default(), follow_every: Duration::ZERO, torrent_poll: Duration::ZERO };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into(), scans: Default::default() }).unwrap();
     let new = |title: &str, size: usize| uploads::NewUpload { ids: None, name: "a.mkv".into(), size: size as u64, media: serde_json::from_value(film(title)).unwrap(), versions: vec![], prefer_pc: false };
@@ -1234,7 +1237,7 @@ async fn japanese_names_are_found_through_anilist() {
 
 /// Um qBittorrent com um só torrent: uma temporada de quatro episódios e um texto.
 #[derive(Default)]
-struct Pretend { dir: PathBuf, here: bool, running: bool, dead: bool, /** Prioridade e progresso de cada arquivo. */ files: [(u8, f64); 5], added: usize, most_on_disk: usize, asked: Vec<String> }
+struct Pretend { dir: PathBuf, here: bool, running: bool, dead: bool, /** Prioridade e progresso de cada arquivo. */ files: [(u8, f64); 5], added: usize, /** O tamanho que cada vídeo diz ter. */ size: Option<u64>, most_on_disk: usize, asked: Vec<String> }
 type Swarm = Arc<std::sync::Mutex<Pretend>>;
 const PACK: &str = "08ada5a7a6183aae1e09d831df6748d566095a10";
 const EPISODE: usize = 1000;
@@ -1267,7 +1270,7 @@ fn fake_torrents(swarm: Swarm) -> Router {
                 } }
                 s.most_on_disk = s.most_on_disk.max(std::fs::read_dir(dir.join("Dark S01")).map_or(0, |d| d.count()));
             }
-            Json((0..5).map(|i| json!({"index": i, "name": in_pack(i), "size": EPISODE, "progress": s.files[i].1, "priority": s.files[i].0})).collect::<Vec<_>>()) }))
+            Json((0..5).map(|i| json!({"index": i, "name": in_pack(i), "size": s.size.unwrap_or(EPISODE as u64), "progress": s.files[i].1, "priority": s.files[i].0})).collect::<Vec<_>>()) }))
         .route("/api/v2/torrents/filePrio", post(move |State(s): S, b: String| async move {
             let f = form(&b);
             for i in f["id"].split('|') { s.lock().unwrap().files[i.parse::<usize>().unwrap()].0 = f["priority"].parse().unwrap(); } }))
@@ -1290,6 +1293,76 @@ fn fake_torrents(swarm: Swarm) -> Router {
         .route("/1/download", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
             if q["link"] == "magnet" { (StatusCode::MOVED_PERMANENTLY, [("location", format!("magnet:?xt=urn:btih:{PACK}"))]).into_response() } else { "dpacote".into_response() } }))
         .with_state(swarm)
+}
+
+#[tokio::test]
+async fn a_followed_series_brings_what_is_missing() {
+    let (e, swarm) = env_swarm(u64::MAX, false).await;
+    swarm.lock().unwrap().size = Some(1_500_000_000);
+    let all = json!({"voice": "portuguese", "start": "all"});
+    assert_eq!(e.torrent("PUT", "follows/70523", json!({"voice": "portuguese", "start": "all", "quality": 480})).await.0, 400);
+    assert_eq!(e.torrent("POST", "follows/70523/search", Value::Null).await.0, 404);
+    for item in ["5e", "e2"] { assert_eq!(e.torrent("GET", &format!("library/series?item={item}"), Value::Null).await, (200, json!({"series": 70523}))); }
+    for item in ["f1", "..", "99"] { assert_eq!(e.torrent("GET", &format!("library/series?item={item}"), Value::Null).await.0, 404, "{item}"); }
+    assert_eq!(e.torrent("PUT", "follows/70523", all.clone()).await.0, 204);
+    // A biblioteca tem o 1 e o 2; o 5 ainda não foi ao ar.
+    let lib = |n: u16| e.dir.path().join(format!("lib/series/Dark/Season 01/Dark S01E0{n} - Dual áudio.mkv"));
+    until("os que faltam chegarem", || lib(3).exists() && lib(4).exists()).await;
+    let mut v = Value::Null;
+    for _ in 0..100 {
+        v = e.torrent("GET", "follows", Value::Null).await.1;
+        if v[0]["have"] == 4 { break; }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((v[0]["have"].as_u64(), v[0]["title"].as_str(), v[0]["quality"].as_u64()), (Some(4), Some("Dark"), Some(1080)), "{v}");
+    assert_eq!(v[0]["episodes"], json!([{"season": 1, "episode": 5, "name": "Parte 5", "date": "2999-01-01", "state": "upcoming", "why": null, "job": null, "next": null}]));
+    assert!(!lib(1).exists() && !lib(2).exists() && e.queue.list().len() == 2);
+    // Apagar da biblioteca não traz de volta.
+    std::fs::remove_file(lib(3)).unwrap();
+    e.torrent("POST", "follows/70523/search", Value::Null).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(e.queue.list().len(), 2);
+    assert_eq!(e.torrent("DELETE", "follows/70523", Value::Null).await.0, 204);
+    assert_eq!(e.torrent("GET", "follows", Value::Null).await.1, json!([]));
+}
+
+#[tokio::test]
+async fn a_download_nobody_has_gives_way_and_a_cancelled_one_stays_away() {
+    let (e, swarm) = env_swarm(u64::MAX, true).await;
+    swarm.lock().unwrap().size = Some(1_500_000_000);
+    e.torrent("PUT", "follows/70523", json!({"voice": "original", "start": "season"})).await;
+    let state = async |n: usize| e.torrent("GET", "follows", Value::Null).await.1[0]["episodes"][n].clone();
+    until("começar", || e.queue.list().len() == 2).await;
+    assert_eq!(state(0).await["state"], "on_the_way");
+    let third = e.queue.list().into_iter().find(|j| j.media.label().ends_with("E03")).unwrap();
+    assert_eq!(e.call("DELETE", &format!("/{}", third.id), "admin", None).await.0, 204);
+    assert_eq!(state(0).await["state"], "skipped");
+    // O outro não anda: sai da lista e, sem outra opção, espera.
+    until("desistir do parado", || e.queue.list().iter().all(|j| j.id == third.id)).await;
+    for _ in 0..100 { if state(1).await["why"] == "unusable" { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+    assert_eq!((&state(0).await["state"], &state(1).await["state"], &state(1).await["why"]), (&json!("skipped"), &json!("searching"), &json!("unusable")));
+    // Pedir de novo vale mais que o cancelamento.
+    e.torrent("POST", "follows/70523/search", Value::Null).await;
+    until("voltar a procurar", || e.queue.list().iter().any(|j| j.id != third.id && j.media.label().ends_with("E03"))).await;
+}
+
+#[tokio::test]
+async fn following_only_what_comes_next_downloads_nothing_old() {
+    let (e, swarm) = env_swarm(u64::MAX, false).await;
+    e.torrent("PUT", "follows/70523", json!({"voice": "original", "start": "next"})).await;
+    for _ in 0..100 { if e.torrent("GET", "follows", Value::Null).await.1[0]["checked"].is_u64() { break; } tokio::time::sleep(Duration::from_millis(20)).await; }
+    let v = e.torrent("GET", "follows", Value::Null).await.1;
+    assert_eq!((v[0]["episodes"].as_array().map(Vec::len), &v[0]["episodes"][0]["episode"]), (Some(1), &json!(5)), "{v}");
+    assert!(swarm.lock().unwrap().asked.iter().all(|a| !a.starts_with("Dark")));
+    // Sem o Jellyfin, tudo pareceria faltar: não pode baixar nada.
+    let mut cfg = e.queue.cfg.clone();
+    let dir = tempfile::tempdir().unwrap();
+    cfg.data = dir.path().into();
+    let q = Queue::open(cfg, Jellyfin { base: "http://127.0.0.1:9".into(), ..e.queue.jellyfin.clone() }).unwrap();
+    q.follow(70523, serde_json::from_value(json!({"voice": "original", "start": "all"})).unwrap()).await.unwrap_or_else(|e| panic!("{}", e.1));
+    tokio::spawn(q.clone().run_follows());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(q.list().is_empty() && swarm.lock().unwrap().asked.iter().all(|a| !a.starts_with("Dark")));
 }
 
 async fn env_swarm(max_staging: u64, dead: bool) -> (Env, Swarm) {

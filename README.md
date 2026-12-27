@@ -14,6 +14,7 @@ clientes do Jellyfin também funcionam, sem a parte de importação.
 - **Guarda versões**: dublado, legendado e dual áudio, e cópias em 720p ou 1080p leve. A conversão roda no
   servidor com teto de processador e memória, ou emprestada a um PC com o aplicativo aberto.
 - **Procura e baixa torrents**, se você ligar, sempre por dentro de uma VPN e sem semear depois.
+- **Acompanha séries**: procura cada episódio novo e o põe na biblioteca sozinho, dublado ou legendado.
 - **Aceita legendas** em arquivo, junto com o vídeo ou depois, e procura em português no OpenSubtitles.com e
   no SubDL as que faltarem.
 - **Usa o Google Drive** como biblioteca, com cache local e aviso do que ainda não terminou de subir.
@@ -87,6 +88,8 @@ Opcional e desligado por padrão. O [Prowlarr](https://prowlarr.com) procura nos
    ```
 
 4. Abra `http://localhost:9696` e cadastre os sites no Prowlarr. O painel só abre na própria máquina; de outra, use `ssh -L 9696:127.0.0.1:9696 servidor`.
+
+Com a busca ligada, "Acompanhar série" também aparece no app. O servidor confere no TMDB o que já foi ao ar, procura o que falta com o áudio e a qualidade pedidos e importa. O que ainda não saiu, ou só saiu com o outro áudio, ele procura de novo mais tarde; um download parado dá lugar a outra opção. Um episódio que você cancelar ou apagar da biblioteca não volta sozinho.
 
 O botão "Buscar opções de download" aparece na tela Importar do app, que também aceita links magnet e arquivos `.torrent`. Baixe apenas o que você tem direito de baixar.
 

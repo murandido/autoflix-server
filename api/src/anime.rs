@@ -29,7 +29,7 @@ pub enum Numbering {
 /// Uma temporada lançada, e onde ela começa no TMDB.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Part {
-    pub anilist: u32, pub name: Option<String>, pub episodes: Option<u16>, pub season: u16, pub first: u16,
+    pub anilist: u32, pub name: Option<String>, /** O nome em japonês, com o nosso alfabeto. */ #[serde(skip)] pub romaji: Option<String>, pub episodes: Option<u16>, pub season: u16, pub first: u16,
     /// A temporada escrita nos arquivos ("S02"), e quantos episódios dela vêm antes desta parte.
     pub aired: Option<u16>, pub aired_before: u16,
 }
@@ -242,7 +242,8 @@ impl Anime {
             follows = start.zip(count).map(|((season, first), count)| (season, first + count));
             let Some((season, first)) = start else { continue };
             let name = known(e.anilist).and_then(|m| m["title"]["english"].as_str().or(m["title"]["romaji"].as_str())).map(Into::into);
-            parts.push(Part { anilist: e.anilist, name, episodes: None, season, first, aired: e.aired.filter(|n| *n > 0), aired_before: e.aired_before });
+            let romaji = known(e.anilist).and_then(|m| m["title"]["romaji"].as_str()).map(Into::into);
+            parts.push(Part { anilist: e.anilist, name, romaji, episodes: None, season, first, aired: e.aired.filter(|n| *n > 0), aired_before: e.aired_before });
         }
         parts.sort_by_key(|p| (p.season, p.first));
         parts.dedup_by_key(|p| (p.season, p.first));

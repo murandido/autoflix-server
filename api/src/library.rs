@@ -133,7 +133,7 @@ impl Queue {
             // A ordem dos episódios vale também na fila.
             let created_at = now + added.len() as u64;
             added.push(Job {
-                id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, ids: None, release: None, lookup: None, media: t.media, status: Status::Done, downloaded: t.size, total: Some(t.size),
+                id: uuid::Uuid::new_v4().to_string(), url: None, upload: None, torrent: None, ids: None, release: None, lookup: None, voice: None, media: t.media, status: Status::Done, downloaded: t.size, total: Some(t.size),
                 error: None, path: Some(t.path), created_at, versions, prefer_pc: req.prefer_pc, source: None, drive: None,
             });
         }

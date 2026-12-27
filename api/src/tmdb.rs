@@ -11,7 +11,7 @@ const FRESH: Duration = Duration::from_secs(6 * 3600);
 const MAX_KEPT: usize = 300;
 const POSTERS: &str = "https://image.tmdb.org/t/p/w342";
 
-/// Como cada serviço numera um título. O Sonarr usa o do TVDB; o do AniList fica para os animes.
+/// Como cada serviço numera um título. O do TVDB é o que os sites costumam seguir; o do AniList fica para os animes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ids {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,16 +28,16 @@ pub enum TitleKind { Movie, Series }
 
 #[derive(Debug, Serialize)]
 pub struct Found {
-    kind: TitleKind, title: String, original_title: String, year: Option<u16>, overview: String, poster: Option<String>, ids: Ids,
+    kind: TitleKind, pub title: String, pub original_title: String, pub year: Option<u16>, overview: String, poster: Option<String>, pub ids: Ids,
     /// O item do Jellyfin, para o que já está na biblioteca.
     item: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct Details {
-    #[serde(flatten)] found: Found, seasons: Vec<Season>, anime: bool,
+    #[serde(flatten)] pub found: Found, pub seasons: Vec<Season>, pub anime: bool,
     /// As temporadas como foram lançadas, só para animes.
-    parts: Vec<Part>,
+    pub parts: Vec<Part>,
     /// Os especiais, com nome e data para dar para reconhecer cada um.
     specials: Vec<Special>,
     /// Os especiais que o AniList tem como títulos à parte.
@@ -45,21 +45,21 @@ pub struct Details {
     /// O que já foi escolhido para os arquivos desta série.
     numbering: Option<Numbering>,
     /// Como os sites de torrent costumam chamar o título, se for diferente dos outros nomes.
-    english_title: Option<String>,
+    pub english_title: Option<String>,
 }
 #[derive(Serialize)]
-struct Special { number: u16, name: String, date: Option<String> }
+pub struct Special { number: u16, name: String, date: Option<String> }
 impl Special {
     fn nameless(&self) -> bool {
         self.name.is_empty() || self.name.rsplit_once(' ').is_some_and(|(word, n)| !word.contains(' ') && n.parse() == Ok(self.number))
     }
 }
 #[derive(Serialize)]
-struct Season { number: u16, name: String, /** O número do primeiro episódio: há séries que continuam a contagem da temporada anterior. */ first: u16, episodes: u16, /** Os episódios que já estão na biblioteca. */ have: Vec<u16> }
+pub struct Season { pub number: u16, name: String, /** O número do primeiro episódio: há séries que continuam a contagem da temporada anterior. */ pub first: u16, pub episodes: u16, /** Os episódios que já estão na biblioteca. */ have: Vec<u16> }
 
 #[derive(Deserialize)]
 pub struct Search { q: String, year: Option<u16>, #[serde(default)] language: String }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct In { #[serde(default)] language: String }
 
 pub struct Tmdb { http: reqwest::Client, base: String, token: Option<String>, kept: Mutex<HashMap<String, (Instant, Value)>> }
@@ -99,6 +99,10 @@ impl Tmdb {
         Ok(answer)
     }
 
+    /// A série e a temporada como vieram, no idioma de sempre.
+    pub async fn series(&self, id: u32) -> Result<Value, ApiError> { self.get(&format!("tv/{id}"), &[("language", language("")), ("append_to_response", "external_ids")]).await }
+    pub async fn season(&self, id: u32, season: u16) -> Result<Value, ApiError> { self.get(&format!("tv/{id}/season/{season}"), &[("language", language(""))]).await }
+
     async fn search(&self, text: &str, language: &str) -> Result<Vec<Found>, ApiError> {
         let all = self.get("search/multi", &[("query", text), ("language", language), ("include_adult", "false")]).await?;
         Ok(all["results"].as_array().into_iter().flatten().filter_map(|r| match r["media_type"].as_str()? {
@@ -118,12 +122,14 @@ fn read(r: &Value, kind: TitleKind) -> Option<Found> {
     Some(Found {
         kind, title: Some(text(title)).filter(|t| !t.is_empty())?, original_title: text(original),
         year: text(date).get(..4).and_then(|y| y.parse().ok()), overview: text("overview"),
-        poster: r["poster_path"].as_str().map(|p| format!("{POSTERS}{p}")),
+        poster: poster(r),
         ids: Ids { tmdb: Some(number(&r["id"])?), tvdb: number(&r["external_ids"]["tvdb_id"]), anilist: None }, item: None,
     })
 }
 
-fn number<T: TryFrom<u64>>(v: &Value) -> Option<T> { v.as_u64().filter(|n| *n > 0).and_then(|n| n.try_into().ok()) }
+pub fn poster(r: &Value) -> Option<String> { r["poster_path"].as_str().map(|p| format!("{POSTERS}{p}")) }
+
+pub fn number<T: TryFrom<u64>>(v: &Value) -> Option<T> { v.as_u64().filter(|n| *n > 0).and_then(|n| n.try_into().ok()) }
 
 /// One Piece, no TMDB, começa a segunda temporada no episódio 62: o último que foi ao ar passa do tamanho da temporada dele.
 fn counts_on(r: &Value) -> bool {
@@ -142,7 +148,7 @@ fn is_anime(r: &Value) -> bool {
 }
 
 /// "2014-12-09" em dias.
-fn day_of(date: &str) -> Option<i64> {
+pub fn day_of(date: &str) -> Option<i64> {
     let mut n = date.splitn(3, '-').map(|n| n.parse().ok());
     Some(day(n.next()??, n.next()??, n.next()??))
 }
@@ -249,7 +255,7 @@ impl Queue {
         all
     }
 
-    async fn episodes_of(&self, series: &str) -> Result<Vec<(u16, u16)>> {
+    pub async fn episodes_of(&self, series: &str) -> Result<Vec<(u16, u16)>> {
         let all = self.jellyfin.items(&[("parentId", series), ("recursive", "true"), ("includeItemTypes", "Episode"), ("isMissing", "false")]).await?;
         Ok(all.iter().filter_map(|e| {
             let first: u16 = number(&e["IndexNumber"])?;

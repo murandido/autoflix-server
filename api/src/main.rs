@@ -5,12 +5,14 @@ mod convert_queue;
 mod converter;
 mod drive;
 mod finder;
+mod follow;
 mod jellyfin;
 mod jobs;
 mod library;
 mod loans;
 mod media;
 mod net;
+mod release;
 mod retag;
 mod subtitles;
 mod tmdb;
@@ -64,6 +66,8 @@ pub struct Config {
     pub prowlarr: Option<(String, String)>,
     /// De quanto em quanto tempo ver como vão os torrents.
     pub torrent_poll: Duration,
+    /// De quanto em quanto tempo conferir as séries acompanhadas.
+    pub follow_every: Duration,
 }
 
 #[derive(Clone)]
@@ -81,7 +85,7 @@ impl From<anyhow::Error> for ApiError {
 }
 
 #[derive(Deserialize)]
-struct NewImport { #[serde(default)] url: String, #[serde(default)] torrent: Option<torrents::Pick>, media: Media, #[serde(default)] ids: Option<tmdb::Ids>, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool }
+struct NewImport { #[serde(default)] url: String, #[serde(default)] torrent: Option<torrents::Pick>, media: Media, #[serde(default)] ids: Option<tmdb::Ids>, #[serde(default)] versions: Vec<Kind>, #[serde(default)] prefer_pc: bool, #[serde(skip)] voice: Option<release::Voice> }
 #[derive(Deserialize)]
 struct Link { url: String }
 #[derive(Deserialize)]
@@ -172,6 +176,15 @@ async fn close_torrent(State(app): State<App>, Path(id): Path<String>) -> Reply<
     app.queue.close_torrent(&id).await.map(|()| StatusCode::NO_CONTENT)
 }
 async fn releases(State(app): State<App>, Json(w): Json<torrents::Wanted>) -> Reply<Response> { Ok(Json(app.queue.find_releases(w).await?).into_response()) }
+async fn followed(State(app): State<App>) -> Response { Json(app.queue.followed()).into_response() }
+async fn series_of(State(app): State<App>, Query(i): Query<Item>) -> Reply<Response> {
+    Ok(Json(serde_json::json!({ "series": app.queue.series_of(&i.item).await? })).into_response())
+}
+async fn follow_series(State(app): State<App>, Path(id): Path<u32>, Json(c): Json<follow::Choice>) -> Reply<StatusCode> {
+    app.queue.follow(id, c).await.map(|()| StatusCode::NO_CONTENT)
+}
+async fn unfollow(State(app): State<App>, Path(id): Path<u32>) -> Reply<StatusCode> { app.queue.unfollow(id).map(|()| StatusCode::NO_CONTENT) }
+async fn search_followed(State(app): State<App>, Path(id): Path<u32>) -> Reply<StatusCode> { app.queue.search_now(id).map(|()| StatusCode::NO_CONTENT) }
 async fn waiting_for_drive(State(app): State<App>) -> Response { Json(app.queue.waiting_for_drive().await).into_response() }
 async fn search(State(app): State<App>, Query(s): Query<tmdb::Search>) -> Reply<Response> {
     Ok(Json(app.queue.search_titles(&s).await?).into_response())
@@ -286,9 +299,13 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/torrents", get(torrents_here).post(open))
         .route("/autoflix/torrents/file", post(open_torrent_file).layer(DefaultBodyLimit::max(torrents::MAX_FILE)))
         .route("/autoflix/torrents/{id}", get(opened_torrent).delete(close_torrent))
+        .route("/autoflix/follows", get(followed))
+        .route("/autoflix/follows/{id}", put(follow_series).delete(unfollow))
+        .route("/autoflix/follows/{id}/search", post(search_followed))
         .route("/autoflix/backup", get(last_backup))
         .route("/autoflix/drive", get(waiting_for_drive))
         .route("/autoflix/estimate", post(estimate))
+        .route("/autoflix/library/series", get(series_of))
         .route("/autoflix/library/estimate", post(estimate_copies))
         .route("/autoflix/library/copies", post(add_copies))
         .route("/autoflix/library/audio", put(retag))
@@ -381,6 +398,7 @@ async fn main() -> Result<()> {
         qbittorrent: service("QBITTORRENT_URL", "QBITTORRENT_KEY"),
         prowlarr: service("PROWLARR_URL", "PROWLARR_KEY"),
         torrent_poll: Duration::from_secs(2),
+        follow_every: Duration::from_secs(10 * 60),
         library_is_mount: var("LIBRARY_IS_MOUNT").as_deref() == Some("true"),
         min_free: var("MIN_FREE_GB").map_or(Ok(30), |v| v.parse::<u64>()).context("MIN_FREE_GB inválido")? << 30,
         max_staging: match var("MAX_STAGING_GB") {
@@ -397,6 +415,7 @@ async fn main() -> Result<()> {
     tokio::spawn(queue.clone().resume_carries());
     tokio::spawn(queue.clone().run_torrents());
     tokio::spawn(queue.clone().run_lookups());
+    tokio::spawn(queue.clone().run_follows());
     tokio::spawn(queue.run());
     serve(app, var("LISTEN").unwrap_or("0.0.0.0:8097".into())).await
 }

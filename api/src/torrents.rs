@@ -37,7 +37,7 @@ pub struct Torrent {
 }
 
 #[derive(Deserialize)]
-pub struct Pick { id: String, file: usize }
+pub struct Pick { pub id: String, pub file: usize }
 
 #[derive(Clone, Debug, Deserialize)]
 struct Info {
@@ -52,9 +52,9 @@ impl Info { fn stopped(&self) -> bool { self.state.starts_with("stopped") } }
 struct File { index: usize, name: String, size: u64, progress: f64, priority: u8 }
 
 #[derive(Serialize)]
-pub struct Opened { name: String, /** Já se sabe o que tem dentro. */ ready: bool, /** Quem está ligado a nós agora. */ peers: u32, videos: Vec<Video> }
+pub struct Opened { name: String, /** Já se sabe o que tem dentro. */ pub ready: bool, /** Quem está ligado a nós agora. */ peers: u32, pub videos: Vec<Video> }
 #[derive(Serialize)]
-struct Video { file: usize, name: String, size: u64 }
+pub struct Video { pub file: usize, pub name: String, pub size: u64 }
 
 pub enum Source { Magnet(String), File(Vec<u8>) }
 
@@ -251,7 +251,7 @@ impl Queue {
         t.keep(&pick.id).await.map_err(down)?;
         t.touch(&pick.id);
         let mut job = Job::new(new.media, &new.versions, new.prefer_pc)?;
-        (job.ids, job.total) = (new.ids, Some(file.size));
+        (job.ids, job.voice, job.total) = (new.ids, new.voice, Some(file.size));
         job.torrent = Some(Torrent { id: pick.id, file: file.index, name: file.name, held: false, seeds: 0, speed: 0 });
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.values().any(|e| !e.job.status.finished() && e.job.media.library_path("") == job.media.library_path("")) {
@@ -295,6 +295,7 @@ impl Queue {
         tracing::warn!(id, "importação de torrent falhou: {why}");
         self.update(id, true, |j| { j.status = Status::Failed; j.error = Some(why.into()); });
         self.drop_staged_subtitles(id);
+        self.follows.wake.notify_one();
     }
 
     /// Uma volta: vê o que chegou, chama os próximos e deixa o qBittorrent baixando só o que falta.
@@ -445,7 +446,13 @@ impl Queue {
             let _ = tokio::fs::remove_file(&part).await;
             // Outro nome para o mesmo arquivo: não ocupa o disco duas vezes.
             if tokio::fs::hard_link(&file, &part).await.is_err() { tokio::fs::copy(&file, &part).await?; }
-            if let Some(base) = self.cfg.converter.as_deref() && matches!(self.probe(base, &part).await, Ok(None)) { bail!("o arquivo não é um vídeo legível"); }
+            if let Some(base) = self.cfg.converter.as_deref() {
+                match self.probe(base, &part).await {
+                    Ok(None) => bail!("o arquivo não é um vídeo legível"),
+                    Ok(Some(p)) => if let Some(why) = job.voice.and_then(|v| crate::follow::wrong_voice(v, &p.audio_languages)) { bail!(why); },
+                    Err(_) => {}
+                }
+            }
             self.finish(&job, &part, &dest).await
         }.await;
         let _ = tokio::fs::remove_file(&part).await;
@@ -477,7 +484,7 @@ pub struct Prowlarr {
 }
 
 #[derive(Deserialize)]
-pub struct Wanted { queries: Vec<String>, #[serde(default)] series: bool }
+pub struct Wanted { pub queries: Vec<String>, #[serde(default)] pub series: bool }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -488,14 +495,14 @@ struct Hit {
 #[derive(Deserialize)]
 struct Site { id: u32, name: String, #[serde(default)] enable: bool, #[serde(default)] protocol: String }
 #[derive(Serialize)]
-pub struct Findings { found: Vec<Release>, /** Os sites que não responderam. */ silent: Vec<String>, /** Quantos sites há para procurar. */ sites: usize }
+pub struct Findings { pub found: Vec<Release>, /** Os sites que não responderam. */ pub silent: Vec<String>, /** Quantos sites há para procurar. */ pub sites: usize }
 #[derive(Serialize)]
-pub struct Release { id: String, title: String, size: u64, site: String, seeds: u32, peers: u32, date: Option<String> }
+pub struct Release { pub id: String, pub title: String, pub size: u64, site: String, pub seeds: u32, peers: u32, date: Option<String> }
 
 const KEPT_FOR: Duration = Duration::from_secs(2 * 3600);
 /// Um site travado não pode segurar os outros.
 const SITE_LIMIT: Duration = Duration::from_secs(40);
-const MAX_QUERIES: usize = 6;
+const MAX_QUERIES: usize = 8;
 const MAX_FOUND: usize = 200;
 
 impl Prowlarr {
@@ -516,7 +523,7 @@ impl Prowlarr {
 }
 
 /// Sem acento, sem pontuação e em minúsculas, para comparar nomes.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.to_lowercase().chars().filter(|c| !matches!(c, '\'' | '’')).map(|c| match c {
         'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a', 'é' | 'è' | 'ê' | 'ë' => 'e', 'í' | 'ì' | 'î' | 'ï' => 'i', 'ó' | 'ò' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
         'ú' | 'ù' | 'û' | 'ü' => 'u', 'ç' => 'c', 'ñ' => 'n', c if c.is_alphanumeric() => c, _ => ' ',

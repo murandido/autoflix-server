@@ -17,7 +17,8 @@ Adiado em 2026-12-24: sem tela 4K/HDR para testar (a do notebook é 1080p SDR).
 - Pedidos: quem não é administrador pede um título, e o administrador aceita.
 - Legendas automáticas: numerar os animes como os sites de legenda, que seguem o IMDb e não o TMDB; Legendas.net como outra fonte, se faltar.
 - Seed só para sites privados, com meta por site, se um dia forem usados.
-- Sonarr e Radarr, só para escolher o que baixar; quem importa continua sendo a nossa API.
+- Esperar um filme que ainda não saiu, como já se faz com as séries acompanhadas. Sem Sonarr nem Radarr: a nossa API faz o papel deles.
+- Trocar um episódio importado por outro melhor que apareça depois.
 - Retomar downloads interrompidos em vez de recomeçar.
 
 ## Versões menores (720p e 1080p leve)

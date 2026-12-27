@@ -114,8 +114,7 @@ impl Media {
     pub fn named_like(&self, file: &Path) -> Option<(String, Option<u16>)> {
         let up = match self { Media::Movie { .. } => 1, Media::Episode { .. } => 2 };
         let folder = file.ancestors().nth(up)?.file_name()?.to_str()?;
-        let dated = folder.strip_suffix(')').and_then(|f| f.rsplit_once(" (")).and_then(|(t, y)| Some((t.to_string(), Some(y.parse().ok()?))));
-        let (title, year) = dated.unwrap_or_else(|| (folder.into(), None));
+        let (title, year) = undated(folder);
         let same = match self {
             Media::Movie { .. } => Media::Movie { title: title.clone(), year, audio: None },
             Media::Episode { season, episode, .. } => Media::Episode { title: title.clone(), year, season: *season, episode: *episode, audio: None },
@@ -142,6 +141,12 @@ impl Media {
 }
 
 fn stem(file: &Path) -> String { file.file_stem().unwrap_or_default().to_string_lossy().into_owned() }
+
+/// "Dark (2017)" dá o título e o ano.
+pub fn undated(folder: &str) -> (String, Option<u16>) {
+    let dated = folder.strip_suffix(')').and_then(|f| f.rsplit_once(" (")).and_then(|(t, y)| Some((t.to_string(), Some(y.parse().ok()?))));
+    dated.unwrap_or_else(|| (folder.into(), None))
+}
 
 fn with_year(title: &str, year: Option<u16>) -> String {
     let title = clean(title);
