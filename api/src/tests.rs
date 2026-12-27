@@ -74,11 +74,41 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
                     {"media_type": "movie", "id": 438631, "title": "Duna", "original_title": "Dune", "release_date": "2021-09-15", "poster_path": "/p.jpg", "overview": "Areia."},
                     {"media_type": "movie", "id": 5, "title": "Duna sem data", "release_date": ""},
                 ]),
+                "Sombra" => json!([{"media_type": "tv", "id": 8, "name": "Sombra"}]),
                 "Dark" => json!([{"media_type": "tv", "id": 2883, "name": "Sombras da Noite", "original_name": "Dark Shadows", "first_air_date": "1966-06-27"}, {"media_type": "tv", "id": 70523, "name": "Dark", "original_name": "Dark", "first_air_date": "2017-12-01"}]),
                 _ => json!([]),
             }})).into_response() }))
         .route("/3/tv/70523", get(|| async { Json(json!({"id": 70523, "name": "Dark", "first_air_date": "2017-12-01", "external_ids": {"tvdb_id": 334824},
             "seasons": [{"season_number": 0, "name": "Especiais", "episode_count": 1}, {"season_number": 1, "name": "Temporada 1", "episode_count": 10}]})) }))
+        // Frieren: o TMDB junta numa temporada as duas que foram lançadas.
+        .route("/3/tv/209867", get(|| async { Json(json!({"id": 209867, "name": "Frieren", "original_name": "葬送のフリーレン", "first_air_date": "2023-09-29",
+            "external_ids": {"tvdb_id": 424536}, "genres": [{"id": 16}], "origin_country": ["JP"], "last_episode_to_air": {"season_number": 1, "episode_number": 38},
+            "seasons": [{"season_number": 0, "name": "Especiais", "episode_count": 26}, {"season_number": 1, "name": "Temporada 1", "episode_count": 38}]})) }))
+        .route("/3/tv/209867/season/0", get(|Query(q): Query<std::collections::HashMap<String, String>>| async move { Json(json!({"episodes": [
+            {"episode_number": 1, "name": if q["language"] == "en-US" { "Opening magic" } else { "Episódio 1" }, "air_date": "2023-10-10"}, {"episode_number": 2, "name": "Magia de quê?", "air_date": "2023-10-12"},
+            {"episode_number": 3, "name": "Sem data", "air_date": null}]})) }))
+        .route("/3/tv/95479", get(|| async { Json(json!({"id": 95479, "name": "Jujutsu Kaisen", "genres": [{"id": 16}], "origin_country": ["JP"],
+            "seasons": [{"season_number": 1, "name": "Temporada 1", "episode_count": 59}]})) }))
+        .route("/3/tv/37854", get(|| async { Json(json!({"id": 37854, "name": "One Piece", "genres": [{"id": 16}], "origin_country": ["JP"], "last_episode_to_air": {"season_number": 3, "episode_number": 91},
+            "seasons": [{"season_number": 1, "name": "East Blue", "episode_count": 61}, {"season_number": 2, "name": "Whiskey Peak", "episode_count": 16}, {"season_number": 3, "name": "Drum", "episode_count": 14}]})) }))
+        .route("/lista.json", get(|| async { Json(json!([
+            {"anilist_id": 154587, "type": "TV", "themoviedb_id": {"tv": 209867}, "season": {"tvdb": 1, "tmdb": 1}},
+            {"anilist_id": 182255, "type": "TV", "themoviedb_id": {"tv": 209867}, "season": {"tvdb": 2, "tmdb": 1}, "episode_offset": {"tmdb": 28}},
+            {"anilist_id": 209939, "type": "TV", "themoviedb_id": {"tv": 209867}, "season": {"tvdb": 3, "tmdb": 1}, "episode_offset": {"tmdb": 38}},
+            {"anilist_id": 170068, "type": "ONA", "themoviedb_id": {"tv": 209867}, "season": {"tvdb": 0, "tmdb": 0}},
+            // A lista ainda fala de uma temporada 2 que o TMDB juntou à primeira.
+            {"anilist_id": 113415, "type": "TV", "themoviedb_id": {"tv": 95479}, "season": {"tvdb": 1, "tmdb": 1}},
+            {"anilist_id": 145064, "type": "TV", "themoviedb_id": {"tv": 95479}, "season": {"tvdb": 2, "tmdb": 2}},
+            {"anilist_id": 172463, "type": "TV", "themoviedb_id": {"tv": 95479}, "season": {"tvdb": 3, "tmdb": 1}, "episode_offset": {"tmdb": 47}},
+            {"anilist_id": 999999, "type": "TV", "themoviedb_id": {"tv": 95479}, "season": {"tvdb": 4, "tmdb": 4}},
+            {"anilist_id": 21, "type": "TV", "themoviedb_id": {"tv": 37854}}, {"anilist_id": "estranho", "themoviedb_id": 7}, {"mal_id": 1}])) }))
+        .route("/graphql", post(|State(made): State<Made>, Json(b): Json<Value>| async move {
+            made.lock().unwrap().push(json!({"anilist": b["variables"]}));
+            if b["variables"]["s"] == "cansado" { return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")]).into_response(); }
+            let media = if b["variables"]["s"].is_string() { json!([{"id": 182255}, {"id": 154587}, {"id": 170068}, {"id": 999}]) }
+                else { json!([{"id": 154587, "title": {"romaji": "Sousou no Frieren", "english": "Frieren"}}, {"id": 182255, "title": {"romaji": "Sousou no Frieren 2nd Season", "english": null}},
+                    {"id": 170068, "episodes": 12, "startDate": {"year": 2023, "month": 10, "day": 11}}, {"id": 113415, "episodes": 24}, {"id": 145064, "episodes": 23}, {"id": 172463, "episodes": 12}, {"id": 999999, "episodes": 12}]) };
+            Json(json!({"data": {"Page": {"media": media}}})).into_response() }))
         .route("/filme.mkv", get(|| async { vec![7u8; 300_000] }))
         .route("/pagina.mkv", get(|| async { axum::response::Html("oi") }))
         .route("/lento.mkv", get(|| async {
@@ -92,7 +122,7 @@ async fn env_capped(allow_private: bool, min_free: u64, converter: Option<String
         jellyfin: files.clone(), jellyfin_key: Some("k".into()), library: dir.path().join("lib"),
         data: dir.path().join("data"), min_free, max_staging, allow_private,
         converter, retry: Duration::from_millis(50), jellyfin_library: "/media".into(),
-        loan_ttl, pc_wait, library_is_mount: false, tmdb: files.clone(), tmdb_token: Some("chave.de.teste".into()),
+        loan_ttl, pc_wait, library_is_mount: false, tmdb: files.clone(), anilist: format!("{files}/graphql"), anime_list: format!("{files}/lista.json"), tmdb_token: Some("chave.de.teste".into()),
     };
     let (app, queue) = build(cfg).unwrap();
     tokio::spawn(queue.clone().run_conversions());
@@ -193,7 +223,7 @@ async fn a_file_larger_than_the_disk_fails_cleanly() {
 #[tokio::test]
 async fn unfinished_imports_restart_after_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None, retry: Duration::ZERO, jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: false };
     let c = Jellyfin { http: reqwest::Client::new(), base: "http://x".into(), key: None, library: "/media".into(), scans: Default::default() };
     let q = Queue::open(cfg.clone(), c.clone()).unwrap();
     let job = q.add(Url::parse("http://x/a.mkv").unwrap(), Media::Movie { title: "A".into(), year: None, audio: None }, None, &[], false).unwrap();
@@ -619,7 +649,7 @@ async fn copies_never_leave_the_library_or_split_a_film_in_two() {
 #[tokio::test]
 async fn nothing_is_written_where_the_library_should_be_mounted() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
+    let cfg = Config { jellyfin: "http://x".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX, allow_private: true, converter: None,
         retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: Duration::ZERO, pc_wait: Duration::ZERO, library_is_mount: true };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let part = dir.path().join("a.part");
@@ -735,7 +765,7 @@ async fn cancelling_an_upload_frees_its_place_for_the_next() {
 #[tokio::test]
 async fn an_upload_survives_a_server_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
+    let cfg = Config { jellyfin: "http://127.0.0.1:1".into(), jellyfin_key: None, tmdb: String::new(), tmdb_token: None, anilist: String::new(), anime_list: String::new(), library: dir.path().join("lib"), data: dir.path().into(), min_free: 0, max_staging: u64::MAX,
         allow_private: true, converter: None, retry: Duration::from_millis(5), jellyfin_library: "/media".into(), loan_ttl: LONG, pc_wait: LONG, library_is_mount: false };
     std::fs::create_dir(dir.path().join("lib")).unwrap();
     let open = || Queue::open(cfg.clone(), Jellyfin { http: reqwest::Client::new(), base: "http://127.0.0.1:1".into(), key: None, library: "/media".into(), scans: Default::default() }).unwrap();
@@ -1124,4 +1154,64 @@ async fn a_scan_is_never_asked_during_another() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     jellyfin.refresh().await.unwrap();
     assert_eq!(seen(), (3, 0), "sem varredura em andamento, é na hora");
+}
+
+#[tokio::test]
+async fn anime_seasons_land_on_the_numbers_tmdb_uses() {
+    let e = env(true, 0).await;
+    let (s, f) = e.ask("titles/series/209867").await;
+    assert_eq!((s, &f["anime"], &f["numbering"]), (200, &json!(true), &Value::Null), "{f}");
+    // A terceira ainda não estreou, e o especial não é uma temporada.
+    assert_eq!(f["parts"], json!([
+        {"anilist": 154587, "name": "Frieren", "episodes": 28, "season": 1, "first": 1, "aired": 1, "aired_before": 0},
+        {"anilist": 182255, "name": "Sousou no Frieren 2nd Season", "episodes": 10, "season": 1, "first": 29, "aired": 2, "aired_before": 0}]));
+    assert!(e.queue.cfg.data.join("anime-list.json").exists());
+    assert_eq!(f["specials"][0]["name"], "Opening magic", "sem tradução, em inglês");
+    // O especial é achado pela data, e o TMDB diz o nome de cada um.
+    assert_eq!((&f["extras"], &f["specials"][1]), (&json!([{"anilist": 170068, "first": 1, "episodes": 1}]), &json!({"number": 2, "name": "Magia de quê?", "date": "2023-10-12"})));
+
+    // A escolha e a correção ficam para a próxima vez, e sobrevivem a um reinício.
+    let put = |body: Value| e.http.put(format!("{}/autoflix/titles/series/209867/numbering", e.api)).header("Authorization", "admin").json(&body).send();
+    assert_eq!(put(json!({"numbering": "aired"})).await.unwrap().status(), 204);
+    assert_eq!(put(json!({"start": {"anilist": 182255, "season": 1, "first": 0}})).await.unwrap().status(), 400);
+    assert_eq!(put(json!({"start": {"anilist": 182255, "season": 1, "first": 30}})).await.unwrap().status(), 204);
+    let (app, _) = build(e.queue.cfg.clone()).unwrap();
+    for api in [e.api.clone(), serve(app).await] {
+        let f: Value = e.http.get(format!("{api}/autoflix/titles/series/209867")).header("Authorization", "admin").send().await.unwrap().json().await.unwrap();
+        assert_eq!((&f["numbering"], &f["parts"][0]["episodes"], &f["parts"][1]["first"]), (&json!("aired"), &json!(29), &json!(30)));
+    }
+
+    // A segunda se encaixa entre a primeira e a terceira; a quarta não cabe em lugar nenhum.
+    let (_, j) = e.ask("titles/series/95479").await;
+    let starts: Vec<_> = j["parts"].as_array().unwrap().iter().map(|p| (p["aired"].clone(), p["first"].clone(), p["episodes"].clone())).collect();
+    assert_eq!(starts, [(1, 1, 24), (2, 25, 23), (3, 48, 12)].map(|(a, f, n)| (json!(a), json!(f), json!(n))));
+
+    // One Piece continua a contagem, e não tem temporadas lançadas em separado.
+    let (_, o) = e.ask("titles/series/37854").await;
+    assert_eq!(o["seasons"].as_array().unwrap().iter().map(|s| s["first"].clone()).collect::<Vec<_>>(), [1, 62, 78]);
+    assert_eq!(o["parts"], json!([]));
+    let (_, d) = e.ask("titles/series/70523").await;
+    assert_eq!((&d["anime"], &d["parts"], &d["seasons"][1]["first"]), (&json!(false), &json!([]), &json!(1)));
+    assert_eq!(d["specials"], json!([]), "o TMDB não respondeu, e o resto vale");
+}
+
+#[tokio::test]
+async fn japanese_names_are_found_through_anilist() {
+    let e = env(true, 0).await;
+    let asked = || e.made.lock().unwrap().iter().filter(|m| m["anilist"].is_object()).count();
+    e.ask("search?q=Duna").await;
+    assert_eq!(asked(), 0, "só quando o TMDB não acha");
+    for _ in 0..2 {
+        let (s, all) = e.ask("search?q=sousou%20no%20frieren%202nd%20season").await;
+        assert_eq!((s, all.as_array().unwrap().len()), (200, 1), "as duas temporadas são a mesma série: {all}");
+        assert_eq!((&all[0]["title"], &all[0]["ids"]), (&json!("Frieren"), &json!({"tmdb": 209867, "tvdb": 424536, "anilist": 182255})));
+    }
+    assert_eq!(asked(), 1);
+    let (_, ova) = e.ask("search?q=Sombra%20OVA&language=pt-BR").await;
+    assert_eq!(ova[0]["title"], "Frieren", "o AniList de teste responde a tudo");
+    assert_eq!(e.ask("search?q=cansado").await, (200, json!([])));
+    assert_eq!(e.ask("search?q=outro%20nome").await, (200, json!([])), "respeita a pausa pedida");
+    assert_eq!(asked(), 3);
+    assert_eq!(e.ask("search?q=Sombra%20OVA").await.1[0]["title"], "Frieren", "já perguntado");
+    assert_eq!(e.ask("search?q=Sombra%20Especial").await.1[0]["title"], "Sombra", "sem o AniList, vale a série");
 }

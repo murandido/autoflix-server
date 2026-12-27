@@ -1,5 +1,5 @@
 //! Fila de importação: um download por vez, com o estado salvo em disco.
-use crate::{tmdb::{Ids, Tmdb, Who}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
+use crate::{anime::Anime, tmdb::{Ids, Tmdb, Who}, Config, convert_queue::{Version, VersionStatus}, jellyfin::Jellyfin, loans::Loan, uploads::Incoming, media::{self, Media}, versions::{Kind, Probe}};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -104,6 +104,7 @@ pub struct Queue {
     pub converter: reqwest::Client,
     pub jellyfin: Jellyfin,
     pub tmdb: Tmdb,
+    pub anime: Arc<Anime>,
     /// Medir um link baixa um pedaço dele; poucos de cada vez.
     peeks: tokio::sync::Semaphore,
     pub loans: Mutex<HashMap<String, Loan>>,
@@ -140,8 +141,9 @@ impl Queue {
         let http = crate::net::download_client(cfg.allow_private)?;
         let converter = reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()?;
         let tmdb = Tmdb::new(cfg.tmdb.clone(), cfg.tmdb_token.clone())?;
+        let anime = Arc::new(Anime::open(cfg.anilist.clone(), cfg.anime_list.clone(), cfg.data.clone())?);
         let queue = Arc::new(Self {
-            tmdb,
+            tmdb, anime,
             cfg, jobs: Mutex::new(jobs), wake: Notify::new(), wake_conversions: Notify::new(), told: Default::default(),
             http, converter, jellyfin, peeks: tokio::sync::Semaphore::new(2),
             loans: Default::default(), pc_seen: Default::default(),

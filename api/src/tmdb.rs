@@ -1,5 +1,5 @@
 //! Acha filmes e séries no TMDB, com textos no idioma pedido, e diz o que já está na biblioteca.
-use crate::{ApiError, jobs::Queue, versions::Kind};
+use crate::{ApiError, anime::{Extra, Numbering, Part, day}, jobs::Queue, versions::Kind};
 use anyhow::{Context, Result};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -34,9 +34,26 @@ pub struct Found {
 }
 
 #[derive(Serialize)]
-pub struct Details { #[serde(flatten)] found: Found, seasons: Vec<Season> }
+pub struct Details {
+    #[serde(flatten)] found: Found, seasons: Vec<Season>, anime: bool,
+    /// As temporadas como foram lançadas, só para animes.
+    parts: Vec<Part>,
+    /// Os especiais, com nome e data para dar para reconhecer cada um.
+    specials: Vec<Special>,
+    /// Os especiais que o AniList tem como títulos à parte.
+    extras: Vec<Extra>,
+    /// O que já foi escolhido para os arquivos desta série.
+    numbering: Option<Numbering>,
+}
 #[derive(Serialize)]
-struct Season { number: u16, name: String, episodes: u16, /** Os episódios que já estão na biblioteca. */ have: Vec<u16> }
+struct Special { number: u16, name: String, date: Option<String> }
+impl Special {
+    fn nameless(&self) -> bool {
+        self.name.is_empty() || self.name.rsplit_once(' ').is_some_and(|(word, n)| !word.contains(' ') && n.parse() == Ok(self.number))
+    }
+}
+#[derive(Serialize)]
+struct Season { number: u16, name: String, /** O número do primeiro episódio: há séries que continuam a contagem da temporada anterior. */ first: u16, episodes: u16, /** Os episódios que já estão na biblioteca. */ have: Vec<u16> }
 
 #[derive(Deserialize)]
 pub struct Search { q: String, year: Option<u16>, #[serde(default)] language: String }
@@ -106,6 +123,34 @@ fn read(r: &Value, kind: TitleKind) -> Option<Found> {
 
 fn number<T: TryFrom<u64>>(v: &Value) -> Option<T> { v.as_u64().filter(|n| *n > 0).and_then(|n| n.try_into().ok()) }
 
+/// One Piece, no TMDB, começa a segunda temporada no episódio 62: o último que foi ao ar passa do tamanho da temporada dele.
+fn counts_on(r: &Value) -> bool {
+    let last = &r["last_episode_to_air"];
+    let (Some(season), Some(episode)) = (last["season_number"].as_u64(), last["episode_number"].as_u64()) else { return false };
+    let count = |s: &Value| s["episode_count"].as_u64().unwrap_or(0);
+    let regular = || r["seasons"].as_array().into_iter().flatten().filter_map(|s| Some((s["season_number"].as_u64().filter(|n| *n > 0)?, count(s))));
+    let before: u64 = regular().filter(|(n, _)| *n < season).map(|(_, c)| c).sum();
+    before > 0 && episode > before && regular().any(|(n, c)| n == season && episode > c)
+}
+
+/// Animação feita no Japão, na China ou na Coreia.
+fn is_anime(r: &Value) -> bool {
+    r["genres"].as_array().is_some_and(|g| g.iter().any(|g| g["id"] == 16))
+        && r["origin_country"].as_array().is_some_and(|c| c.iter().any(|c| ["JP", "CN", "KR", "TW"].contains(&c.as_str().unwrap_or_default())))
+}
+
+/// "2014-12-09" em dias.
+fn day_of(date: &str) -> Option<i64> {
+    let mut n = date.splitn(3, '-').map(|n| n.parse().ok());
+    Some(day(n.next()??, n.next()??, n.next()??))
+}
+
+/// "Shingeki no Kyojin OVA" dá "Shingeki no Kyojin".
+fn without_mark(text: &str) -> Option<&str> {
+    let (title, mark) = text.rsplit_once(' ')?;
+    ["ova", "ovas", "oad", "oads", "sp", "special", "specials", "especial", "especiais"].contains(&mark.to_lowercase().as_str()).then(|| title.trim())
+}
+
 /// "Duna 2021" dá `("Duna", 2021)`.
 fn dated(text: &str) -> Option<(&str, u16)> {
     let (title, year) = text.rsplit_once(' ')?;
@@ -123,12 +168,26 @@ impl Queue {
             found = self.tmdb.search(title, language).await?;
             year = year.or(Some(y));
         }
+        if found.is_empty() { found = self.search_anime(text, language).await; }
+        if found.is_empty() && let Some(title) = without_mark(text) { found = self.tmdb.search(title, language).await?; }
         // O TMDB ordena por popularidade: "dark" traria "Sombras da Noite" (Dark Shadows) antes de "Dark".
         let wanted = [text, dated(text).map_or(text, |(title, _)| title)].map(str::to_lowercase);
         let exact = |f: &Found| [&f.title, &f.original_title].iter().any(|t| wanted.contains(&t.to_lowercase()));
         found.sort_by_key(|f| (year.is_some() && f.year != year, !exact(f)));
         self.mark_owned(&mut found).await;
         Ok(found)
+    }
+
+    /// O TMDB não conhece nomes como "Sousou no Frieren 2nd Season"; o AniList, sim.
+    async fn search_anime(&self, text: &str, language: &str) -> Vec<Found> {
+        let found = self.anime.search(text).await;
+        let each = found.iter().map(|(series, id, anilist)| async move {
+            let (kind, path) = if *series { (TitleKind::Series, format!("tv/{id}")) } else { (TitleKind::Movie, format!("movie/{id}")) };
+            let mut found = read(&self.tmdb.get(&path, &[("language", language), ("append_to_response", "external_ids")]).await.ok()?, kind)?;
+            found.ids.anilist = Some(*anilist);
+            Some(found)
+        });
+        futures_util::future::join_all(each).await.into_iter().flatten().collect()
     }
 
     pub async fn title(&self, kind: TitleKind, id: u32, at: &In) -> Result<Details, ApiError> {
@@ -141,15 +200,48 @@ impl Queue {
             Some(item) => self.episodes_of(item).await.unwrap_or_else(|e| { tracing::warn!("não vi os episódios da biblioteca: {e:#}"); vec![] }),
             None => vec![],
         };
-        let seasons = r["seasons"].as_array().into_iter().flatten().filter_map(|s| {
+        let running = counts_on(&r);
+        let mut before = 0;
+        let seasons: Vec<Season> = r["seasons"].as_array().into_iter().flatten().filter_map(|s| {
             // Zero é a temporada dos especiais.
             let at: u16 = s["season_number"].as_u64()?.try_into().ok()?;
             let mut have: Vec<u16> = have.iter().filter(|(season, _)| *season == at).map(|(_, e)| *e).collect();
             have.sort_unstable();
             have.dedup();
-            Some(Season { number: at, name: s["name"].as_str().unwrap_or_default().into(), episodes: number(&s["episode_count"]).unwrap_or(0), have })
+            let episodes = number(&s["episode_count"]).unwrap_or(0);
+            let first = if running && at > 0 { before + 1 } else { 1 };
+            if at > 0 { before += episodes; }
+            Some(Season { number: at, name: s["name"].as_str().unwrap_or_default().into(), first, episodes, have })
         }).collect();
-        Ok(Details { found, seasons })
+        let anime = kind == TitleKind::Series && is_anime(&r);
+        let spans: Vec<_> = seasons.iter().map(|s| (s.number, s.first, s.episodes)).collect();
+        let specials = if seasons.iter().any(|s| s.number == 0 && s.episodes > 0) { self.specials(id, language(&at.language)).await } else { vec![] };
+        let days: Vec<_> = specials.iter().filter_map(|s| Some((s.number, day_of(s.date.as_deref()?)?))).collect();
+        let (parts, extras) = if anime { self.anime.parts(id, &spans, &days).await } else { Default::default() };
+        Ok(Details { found, seasons, anime, parts, specials, extras, numbering: self.anime.numbering(id).filter(|_| kind == TitleKind::Series) })
+    }
+
+    /// Sem eles, ainda dá para importar pelo número.
+    async fn specials(&self, series: u32, language: &str) -> Vec<Special> {
+        let read = async |language: &str| -> Vec<Special> {
+            let r = match self.tmdb.get(&format!("tv/{series}/season/0"), &[("language", language)]).await {
+                Ok(r) => r,
+                Err(e) => { tracing::warn!("não vi os especiais da série {series}: {}", e.1); return vec![]; }
+            };
+            r["episodes"].as_array().into_iter().flatten().filter_map(|e| Some(Special {
+                number: number(&e["episode_number"])?, name: e["name"].as_str().unwrap_or_default().trim().into(),
+                date: e["air_date"].as_str().filter(|d| !d.is_empty()).map(Into::into),
+            })).collect()
+        };
+        let mut all = read(language).await;
+        // Sem tradução, o TMDB só diz "Episódio 3", e o nome em inglês diz mais.
+        if !language.starts_with("en") && all.iter().any(Special::nameless) {
+            let english: HashMap<u16, String> = read("en-US").await.into_iter().map(|s| (s.number, s.name)).collect();
+            for s in all.iter_mut().filter(|s| s.nameless()) {
+                if let Some(name) = english.get(&s.number).filter(|n| !n.is_empty()) { s.name = name.clone(); }
+            }
+        }
+        all
     }
 
     async fn episodes_of(&self, series: &str) -> Result<Vec<(u16, u16)>> {
@@ -197,7 +289,9 @@ pub enum Who { Ids(Ids), SameAs(PathBuf) }
 fn note_ids(library: &Path, ids: &Ids, path: &Path) -> std::io::Result<()> {
     let Some((folder, note, tag)) = note_at(library, path) else { return Ok(()) };
     if note.exists() || other_videos(&folder, &library.join(path)) { return Ok(()); }
-    let lines: String = [("tmdb", ids.tmdb), ("tvdb", ids.tvdb), ("anilist", ids.anilist)].iter().filter_map(|(name, id)| {
+    // No AniList cada temporada é um título, e o arquivo fala da série inteira.
+    let anilist = ids.anilist.filter(|_| tag == "movie");
+    let lines: String = [("tmdb", ids.tmdb), ("tvdb", ids.tvdb), ("anilist", anilist)].iter().filter_map(|(name, id)| {
         let main = if *name == "tmdb" { r#" default="true""# } else { "" };
         id.map(|id| format!("  <uniqueid type=\"{name}\"{main}>{id}</uniqueid>\n"))
     }).collect();

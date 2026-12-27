@@ -1,3 +1,4 @@
+mod anime;
 mod backup;
 mod carry;
 mod convert_queue;
@@ -50,6 +51,9 @@ pub struct Config {
     /// Endereço e chave do TMDB; sem a chave, não há busca de títulos.
     pub tmdb: String,
     pub tmdb_token: Option<String>,
+    pub anilist: String,
+    /// A lista que liga os animes do AniList aos do TMDB.
+    pub anime_list: String,
 }
 
 #[derive(Clone)]
@@ -144,6 +148,9 @@ async fn search(State(app): State<App>, Query(s): Query<tmdb::Search>) -> Reply<
 async fn title(State(app): State<App>, Path((kind, id)): Path<(tmdb::TitleKind, u32)>, Query(at): Query<tmdb::In>) -> Reply<Response> {
     Ok(Json(app.queue.title(kind, id, &at).await?).into_response())
 }
+async fn choose_numbering(State(app): State<App>, Path(id): Path<u32>, Json(c): Json<anime::Chosen>) -> Reply<StatusCode> {
+    app.queue.choose_numbering(id, c).map(|()| StatusCode::NO_CONTENT)
+}
 async fn retag(State(app): State<App>, Json(r): Json<retag::Retag>) -> Reply<Response> {
     let (changed, item) = app.queue.retag(r).await?;
     Ok(Json(serde_json::json!({ "changed": changed, "item": item })).into_response())
@@ -229,6 +236,7 @@ fn router(app: App, allow_private: bool) -> Router {
         .route("/autoflix/imports/{id}", get(one).delete(remove))
         .route("/autoflix/search", get(search))
         .route("/autoflix/titles/{kind}/{id}", get(title))
+        .route("/autoflix/titles/series/{id}/numbering", put(choose_numbering))
         .route("/autoflix/backup", get(last_backup))
         .route("/autoflix/drive", get(waiting_for_drive))
         .route("/autoflix/estimate", post(estimate))
@@ -308,6 +316,8 @@ async fn main() -> Result<()> {
         loan_ttl: Duration::from_secs(120),
         pc_wait: Duration::from_secs(30 * 60),
         tmdb: var("TMDB_URL").unwrap_or("https://api.themoviedb.org".into()).trim_end_matches('/').into(),
+        anilist: var("ANILIST_URL").unwrap_or("https://graphql.anilist.co".into()),
+        anime_list: var("ANIME_LIST_URL").unwrap_or("https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-mini.json".into()),
         tmdb_token: var("TMDB_TOKEN").map(|t| t.trim().into()),
         library_is_mount: var("LIBRARY_IS_MOUNT").as_deref() == Some("true"),
         min_free: var("MIN_FREE_GB").map_or(Ok(30), |v| v.parse::<u64>()).context("MIN_FREE_GB inválido")? << 30,
