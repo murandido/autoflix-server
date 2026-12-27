@@ -534,6 +534,15 @@ fn answers(title: &str, query: &str) -> bool {
     if some { all } else { query.split(' ').all(|w| words.contains(w)) }
 }
 
+/// Se o nome começa pelo título, fora a etiqueta do grupo: "Dark" também está em "Yandere Dark Elf".
+fn opens_with(title: &str, query: &str) -> bool {
+    let mut title = title.trim_start();
+    while let Some((_, rest)) = title.strip_prefix('[').and_then(|t| t.split_once(']')) { title = rest.trim_start(); }
+    let (title, query) = (plain(title), plain(query));
+    let name: Vec<&str> = query.split(' ').filter(|w| !w.chars().any(|c| c.is_ascii_digit())).collect();
+    title.split(' ').take(name.len()).eq(name)
+}
+
 impl Queue {
     pub async fn find_releases(&self, wanted: Wanted) -> Result<Findings, ApiError> {
         self.torrents()?;
@@ -557,7 +566,7 @@ impl Queue {
             }
         }
         hits.retain(|h| h.protocol == "torrent" || h.protocol.is_empty());
-        hits.sort_by_key(|h| std::cmp::Reverse(h.seeders.unwrap_or(0)));
+        hits.sort_by_key(|h| (!queries.iter().any(|q| opens_with(&h.title, q)), std::cmp::Reverse(h.seeders.unwrap_or(0))));
         let mut seen = HashSet::new();
         hits.retain(|h| seen.insert((plain(&h.title), h.size)));
         let mut links = p.found.lock().unwrap();
@@ -620,6 +629,8 @@ mod tests {
     fn what_a_site_sends_must_be_what_was_asked() {
         assert!(answers("Duna.Parte.Dois.2024.1080p.DUBLADO", "Duna: Parte Dois 2024"));
         assert!(answers("Missao Impossivel 1996", "Missão: Impossível 1996") && answers("Marvels Loki S01E02", "Marvel's Loki S01E02"));
+        assert!(opens_with("[WEB] Dark.S01.1080p", "Dark S01") && opens_with("Duna Parte Dois 2024", "Duna: Parte Dois 2024"));
+        assert!(!opens_with("[WF] Yandere Dark Elf (S01)", "Dark S01"));
         assert!(!answers("Dunas do Barato", "Duna 2021") && !answers("Outra Coisa 2024", "Duna 2024"));
         // Um título que é só número não aceita qualquer coisa.
         assert!(answers("1917.2019.1080p", "1917 2019") && !answers("Outra Coisa 2019", "1917 2019"));
